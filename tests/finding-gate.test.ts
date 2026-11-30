@@ -273,7 +273,11 @@ assert.equal(resolvePort({ port: 0 }), 0);
     assert.equal(rejectedRun.blackboard.fix, undefined);
 
     // Run 2: Approved at both gates -> fixes, verifies, drafts, saves to vault
+    const loggedStages: string[] = [];
     const engine = new PipelineEngine({
+      onLog: (ev) => {
+        loggedStages.push(ev.stage);
+      },
       memory: new BehavioralMemory({ baseDir: await makeTempDir('spot-engine-mem2-') }),
       hunterOptions: {
         completionFn: async (_prompt, meta) => {
@@ -339,6 +343,9 @@ assert.equal(resolvePort({ port: 0 }), 0);
       dryRun: true,
     });
     assert.equal(okRun.status, 'completed');
+    for (const stage of ['ingesting', 'memory_recall', 'hunting', 'evaluating', 'localizing', 'fixing', 'verifying', 'drafting_pr', 'completed']) {
+      assert.ok(loggedStages.includes(stage), `Expected stage "${stage}" in logs, got: ${loggedStages.join(', ')}`);
+    }
     assert.equal(okRun.blackboard.verification?.passed, true);
     assert.equal(okRun.blackboard.verification?.reproPassedAfterFix, true);
     assert.equal(okRun.blackboard.verification?.suitePassed, true);

@@ -266,7 +266,45 @@ async function collectGitChurn(
   return counts;
 }
 
-function getScopeKey(filePath: string, depth: number): string {
+function findPackageManifestDirs(trackedFiles: string[]): string[] {
+  const manifests = new Set([
+    'package.json',
+    'go.mod',
+    'mix.exs',
+    'pyproject.toml',
+    'setup.py',
+    'Cargo.toml',
+  ]);
+  const dirs = new Set<string>();
+  for (const file of trackedFiles) {
+    const normalized = normalizePosixPath(file);
+    if (
+      normalized.includes('/node_modules/') ||
+      normalized.includes('/vendor/') ||
+      normalized.includes('/dist/')
+    ) {
+      continue;
+    }
+    const base = path.posix.basename(normalized);
+    if (!manifests.has(base)) continue;
+    const dir = path.posix.dirname(normalized);
+    dirs.add(dir === '' ? '.' : dir);
+  }
+  return [...dirs];
+}
+
+function getScopeKey(filePath: string, depth: number, packageDirs: string[]): string {
+  const nestedPkgs = packageDirs.filter((d) => d !== '.');
+  if (nestedPkgs.length >= 2) {
+    let best: string | undefined;
+    for (const pkg of nestedPkgs) {
+      if (filePath === pkg || filePath.startsWith(`${pkg}/`)) {
+        if (!best || pkg.length > best.length) best = pkg;
+      }
+    }
+    if (best) return best;
+  }
+
   const dir = path.posix.dirname(filePath);
   if (dir === '.' || dir === '') {
     return '.';
@@ -276,7 +314,7 @@ function getScopeKey(filePath: string, depth: number): string {
 
 /**
  * Selects a focused hunt scope for large/monorepo repositories using `git ls-files -z`,
- * git churn clustering, source filtering, and optional uncommitted disk changes.
+ * package manifest detection, git churn clustering, source filtering, and uncommitted disk changes.
  */
 export async function selectHuntScope(
   repoDir: string,
@@ -304,6 +342,10 @@ export async function selectHuntScope(
     ),
   ]);
 
+  const packageDirs = findPackageManifestDirs(trackedFiles);
+  const isMonorepoOrLarge =
+    packageDirs.filter((d) => d !== '.').length >= 2 || trackedFiles.length >= 2500;
+
   const sourceFiles = trackedFiles.filter((file) => {
     if (!isHuntSource(file)) return false;
     if (extFilter && !extFilter.has(path.posix.extname(file).toLowerCase())) {
@@ -319,7 +361,7 @@ export async function selectHuntScope(
   >();
 
   for (const file of sourceFiles) {
-    const scope = getScopeKey(file, scopeDepth);
+    const scope = getScopeKey(file, scopeDepth, packageDirs);
     const baseChurn = churnMap.get(file) ?? 0;
     const dirtyBonus = options.includeDirtyBoost !== false && dirtySet.has(file) ? 5 : 0;
     const fileScore = baseChurn + dirtyBonus;
@@ -355,6 +397,10 @@ export async function selectHuntScope(
 
   for (const cluster of churnClusters) {
     if (selectedFiles.length >= maxFiles) break;
+    if (isMonorepoOrLarge && selectedScopes.length >= 1) {
+      // Focus strictly on the single highest-churn package in monorepos/large trees.
+      break;
+    }
     selectedScopes.push(cluster.scope);
     for (const file of cluster.files) {
       if (selectedFiles.length >= maxFiles) break;

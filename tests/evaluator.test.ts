@@ -110,12 +110,16 @@ describe('Phase 5: BugHunterAgent & BugEvaluatorAgent', () => {
 
     const roundsSeen: number[] = [];
     let retryCalled = false;
+    let sawRecentCommitInPrompt = false;
 
     const hunter = new BugHunterAgent({
       memory,
       stateManager,
       issueId: issue.id,
-      completionFn: async (_prompt, meta) => {
+      completionFn: async (prompt, meta) => {
+        if (prompt.includes('Recent Commit Context:') && prompt.includes('init sample repo')) {
+          sawRecentCommitInPrompt = true;
+        }
         if (meta.phase === 'audit_round' && meta.round) {
           roundsSeen.push(meta.round);
           if (meta.round === 1) {
@@ -171,6 +175,7 @@ assert.equal(resolvePort({ port: 0 }), 0);
     const result = await hunter.run(bb);
 
     assert.deepEqual(roundsSeen, [1, 2, 3, 4]);
+    assert.equal(sawRecentCommitInPrompt, true);
     assert.equal(retryCalled, true);
     assert.equal(result.probeRetriesUsed, 1);
     assert.equal(result.grounding.baseline.testsPassed, true);

@@ -611,6 +611,102 @@ export function auditNote(
   return lines.join('\n');
 }
 
+export function inspectSourceFileHeuristics(
+  source: string,
+  language: ProjectLanguage,
+): string[] {
+  const alerts: string[] = [];
+
+  if (language === 'go') {
+    if (/float64|float32|\bfloat\b|\bmath\.(?:NaN|Inf|IsNaN|IsInf|Abs|Floor|Ceil)|Threshold|Score|Probability|Ratio|\/\s*(?:[A-Za-z_]\w*)/.test(source)) {
+      alerts.push('Arithmetic/IEEE-754: Check for NaN/Inf comparison bypasses (NaN < threshold is false) or division by zero.');
+    }
+    if (/path\.|filepath\.|CleanPart|Clean|Sanitize|Trim|Strip|Prefix|ReplaceAll|strings\.Trim|strings\.Replace|\bJoin\b|\.join\(|\.\.\/|\/\.\./.test(source)) {
+      alerts.push('Path/Sanitization: Audit docstring contracts vs implementation for directory traversal (../, ..\\) and prefix escape.');
+    }
+    if (/\[\s*(?::\s*[^\]]+-1|[^\]]+:\s*[^\]]+|len\([^)]+\)\s*-)/.test(source) || /runes\[|runeCount|clipLine|termLine|Truncat|substring/.test(source)) {
+      alerts.push('Slice/Index Math: Check for negative slice bounds (runes[:max-1] when max <= 0) or empty slice panics.');
+    }
+    if (/map\[|\.Lock\(\)|chan\b|interface\{\}|any\b/.test(source)) {
+      alerts.push('Nil Map/Pointer: Check for assignment to nil map, close on closed channel, or nil pointer dereference.');
+    }
+  } else if (language === 'typescript' || language === 'javascript') {
+    if (/parseFloat|Number\(|Number\.NaN|\bNaN\b|Number\.is(?:NaN|Finite)|Infinity|Math\.(?:floor|ceil|round|abs|max|min)|threshold|score|ratio|\/\s*(?:[A-Za-z_]\w*)/i.test(source)) {
+      alerts.push('Arithmetic/IEEE-754: Check for NaN propagation (NaN < x is false), Infinity division, or missing isFinite validation.');
+    }
+    if (/path\.(?:join|resolve|normalize)|decodeURIComponent|clean|sanitize|strip|replace\(|prefix|\.\.\/|\/\.\./i.test(source)) {
+      alerts.push('Path/Sanitization: Test for directory traversal (../, ..\\), root escapes, or unencoded delimiters.');
+    }
+    if (/\.slice\(|\.substring\(|\.substr\(|\[\s*[^\]]+-\s*1\s*\]|\.length\s*-|\.split\(/i.test(source)) {
+      alerts.push('Slice/Index Bounds: Check for negative slice limits (arr.slice(0, max - 1) with max <= 0) or empty array indexing.');
+    }
+    if (/\?\?|\|\||\?\.|\bdelete\b|JSON\.parse|Object\.assign|__proto__|typeof\b/i.test(source)) {
+      alerts.push('Nullish & Fallback Inversion: Check for falsy inversion (0, false, "" overridden by ||) or null/undefined dereference.');
+    }
+  } else if (language === 'python') {
+    if (/float\(|math\.(?:nan|isnan|isinf|isclose)|round\(|threshold|score|ratio|\/\s*(?:[A-Za-z_]\w*)/i.test(source)) {
+      alerts.push("Arithmetic/IEEE-754: Check for float('nan') comparison bypasses, division by zero, or json.dumps(NaN) ValueError.");
+    }
+    if (/os\.path|pathlib|Path\(|urlparse|unquote|normpath|split\(['"/]\)|\.\.\/|\/\.\./i.test(source)) {
+      alerts.push('Path/Sanitization: Check for directory traversal or os.path.join overriding base prefix with absolute path.');
+    }
+    if (/\[\s*:\s*[^\]]+-1\s*\]|\[\s*-[0-9]+\s*\]|\[\s*0\s*\]|\.pop\(|len\([^)]+\)\s*-/i.test(source)) {
+      alerts.push('Slice/Index Math: Check for items[:max-1] slicing from end when max <= 0, IndexError on empty list, or KeyError.');
+    }
+    if (/def\s+\w+\([^)]*=\s*(?:\[\]|\{\}|set\(\))|if\s+not\s+\w+:|\bNone\b|\.get\(/i.test(source)) {
+      alerts.push('Mutable Defaults & Truthiness: Check for mutable default argument accumulation or `if not val:` overriding valid 0/False/"".');
+    }
+  } else if (language === 'rust') {
+    if (/f32|f64|NAN|INFINITY|is_nan|partial_cmp|threshold|score|\/\s*(?:[A-Za-z_]\w*)/i.test(source)) {
+      alerts.push('Arithmetic/IEEE-754: Check for f64::NAN comparison traps (PartialOrd returns None/false) or division by zero.');
+    }
+    if (/Path::|PathBuf::|\.join\(|\.strip_prefix\(|clean|sanitize|\.\.\/|\/\.\./i.test(source)) {
+      alerts.push("Path/Sanitization: Check for Path::new(base).join('/abs') prefix replacement or traversal escape.");
+    }
+    if (/\[\s*\.\.\s*[^\]]+-1\s*\]|\[\s*[^\]]+\.\.\s*\]|\.get\(|\.len\(\)\s*-/i.test(source)) {
+      alerts.push('Slice/Index Math: Slicing [..max-1] with max <= 0 causes usize subtraction underflow panic.');
+    }
+    if (/\.unwrap\(|\.expect\(|panic!|unreachable!/i.test(source)) {
+      alerts.push('Unchecked Unwrap: Check if None or unexpected input triggers unwrap() panic.');
+    }
+  }
+
+  return alerts.map((a) => `${a} Report only when a non-test caller can supply the triggering value.`);
+}
+
+export async function formatFileAuditHeader(
+  repoDir: string,
+  project: DetectedProject,
+  relPath: string,
+  source: string,
+): Promise<string> {
+  const notes: string[] = [];
+  if (project.primaryLanguage === 'go') {
+    const pkgMatch = source.match(/^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)/m);
+    const goProbe = await goProbeFile(repoDir, relPath);
+    const relProbe = path.relative(repoDir, goProbe.filePath).replace(/\\/g, '/');
+    notes.push(`Go probe: ${relProbe}, package ${pkgMatch?.[1] ?? goProbe.packageName}, test TestHuntedProbe(t *testing.T)`);
+  } else if (project.primaryLanguage === 'rust') {
+    const crate = await rustPackage(repoDir, relPath);
+    const relProbe = path.relative(repoDir, crate.testFilePath).replace(/\\/g, '/');
+    notes.push(`Rust crate \`${crate.packageName}\`, probe ${relProbe}, \`use ${crate.packageName.replace(/-/g, '_')}::...\``);
+  } else if (project.primaryLanguage === 'typescript' || project.primaryLanguage === 'javascript') {
+    const probeAbs = await resolveProbeFile(repoDir, project, { targetFile: relPath });
+    const probeDir = path.dirname(probeAbs);
+    const targetAbs = path.resolve(repoDir, relPath);
+    let relImport = path.relative(probeDir, targetAbs).replace(/\\/g, '/');
+    if (!relImport.startsWith('.')) relImport = `./${relImport}`;
+    relImport = relImport.replace(/\.(?:tsx?|mts|cts)$/, '.js');
+    notes.push(`Probe import path: \`${relImport}\``);
+  }
+
+  const fileHeuristics = inspectSourceFileHeuristics(source, project.primaryLanguage);
+  if (fileHeuristics.length > 0) {
+    notes.push(`Heuristic Alerts:\n  - ${fileHeuristics.join('\n  - ')}`);
+  }
+  return notes.join('\n');
+}
+
 export function probeInstructions(
   project: DetectedProject,
   targetFile?: string,
@@ -620,27 +716,41 @@ export function probeInstructions(
   const common = [
     `Write a minimal, self-contained reproduction probe ${targetNote}.`,
     'Import and execute the actual production function/class from the repository.',
-    'Do NOT reimplement the buggy function inline and do NOT mock away the unit under test.',
+    'Do NOT reimplement the buggy function inline and do NOT define mock/fake/stub/dummy classes or patches.',
+    'Do NOT call external networks, cloud services, or databases (401/403/ECONNREFUSED failures are rejected).',
+    'Do NOT invent NaN, Infinity, or max <= 0 values unless a non-test caller or parser in the repo can produce them.',
+    'For path sanitizers, call the function that joins the result and assert the joined path stays under its prefix.',
     'Assert the expected invariant so the probe exits non-zero (fails) on the bug and exits 0 after the fix.',
   ];
 
   switch (project.primaryLanguage) {
     case 'python':
       common.push(
-        'Use standard library `assert` or `unittest`/`pytest` without relying on CWD imports (`python -P`).',
+        'Write a standalone Python script executed directly with `python3 -P <probe.py>` in < 5s.',
+        'Do NOT modify `sys.path` and do NOT use pytest fixtures or conftest.',
+        'Use `assert actual == expected, "BUG: reason"` or let the real library exception raise inside targetFile.',
       );
       break;
     case 'typescript':
       if (heuristics?.requiresJsExtensionsInImports) {
         common.push('Use `.js` extensions on relative imports to satisfy TypeScript NodeNext resolution.');
       }
-      common.push('Use `node:assert/strict` (or the repo test runner) and throw on invariant violation.');
+      common.push(
+        'Use the exact relative import path shown in the file header (e.g. `../src/...`) and `node:assert/strict`.',
+        'Do NOT use vitest, jest, or mocha wrappers—write top-level code/assertions executed directly with `tsx`.',
+      );
       break;
     case 'go':
-      common.push('Write a standard `TestSpotProbe*(t *testing.T)` function in the target package (`*_test.go`).');
+      common.push(
+        'Write a standard `func TestHuntedProbe(t *testing.T)` in the SAME package clause as the target file (not `package foo_test`).',
+        'Let panics happen naturally or fail with `t.Fatalf("BUG: ...")`.',
+      );
       break;
     case 'rust':
-      common.push('Write an integration test (`#[test] fn spot_probe_*()`) under `tests/` importing the crate.');
+      common.push(
+        'Write an integration test (`#[test] fn hunted_probe() { ... }`) importing the crate (`use <crate_name>::...`).',
+        'Do NOT wrap panics in `catch_unwind`; use `assert_eq!(actual, expected, "BUG: ...")` or let panics fire.',
+      );
       break;
     default:
       break;
@@ -802,7 +912,7 @@ export async function buildProbeCommand(
 
   switch (language) {
     case 'python': {
-      const rawCmd = options.useModuleRun || project.testRunner === 'pytest'
+      const rawCmd = options.useModuleRun
         ? `pytest ${relProbe}`
         : `python3 ${relProbe}`;
       command = normalizeCommandWithVenv(rawCmd, env);

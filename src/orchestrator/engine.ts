@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -36,7 +35,11 @@ import {
   type SubmitPullRequestOptions,
 } from './submit.js';
 import { runVerification, type RunVerificationOptions } from './verify.js';
-import { GitHubService, parseRepoSlug } from '../utils/github.js';
+import {
+  DEFAULT_PRS_DIR,
+  GitHubService,
+  parseRepoSlug,
+} from '../utils/github.js';
 import { BehavioralMemory } from '../utils/memory.js';
 
 export type PipelineMode = 'issue' | 'hunt';
@@ -167,16 +170,46 @@ export class PipelineEngine {
     }
 
     const slug = parseRepoSlug(request.repo);
-    const meta = await this.github.getRepoMetadata(slug.owner, slug.repo);
     const workspaceRoot =
-      request.workspaceRoot ??
-      path.join(os.tmpdir(), 'spot-workspaces', slug.owner, slug.repo);
+      request.workspaceRoot ?? path.join(DEFAULT_PRS_DIR, slug.repo);
+
+    let existsLocally = false;
+    try {
+      await fs.access(path.join(workspaceRoot, '.git'));
+      existsLocally = true;
+    } catch {
+      existsLocally = false;
+    }
+
+    this.log(
+      'info',
+      'ingesting',
+      existsLocally
+        ? `Using existing repository in ${workspaceRoot}`
+        : `Cloning ${slug.fullName} into ${workspaceRoot}...`,
+      issueId,
+    );
+
+    let meta: Awaited<ReturnType<GitHubService['getRepoMetadata']>> | null = null;
+    try {
+      meta = await this.github.getRepoMetadata(slug.owner, slug.repo);
+    } catch (err) {
+      if (!existsLocally) {
+        throw err;
+      }
+      this.log(
+        'warn',
+        'ingesting',
+        `GitHub metadata lookup failed (${err instanceof Error ? err.message : String(err)}); continuing with local git repository at ${workspaceRoot}`,
+        issueId,
+      );
+    }
 
     const cloned = await this.github.cloneRepo(
       slug.owner,
       slug.repo,
       workspaceRoot,
-      { branch: meta.defaultBranch, pullIfExists: true },
+      { branch: meta?.defaultBranch, pullIfExists: true },
     );
 
     return {
@@ -186,11 +219,11 @@ export class PipelineEngine {
         owner: slug.owner,
         name: slug.repo,
         fullName: slug.fullName,
-        url: meta.htmlUrl,
-        defaultBranch: meta.defaultBranch,
+        url: meta?.htmlUrl ?? `https://github.com/${slug.fullName}`,
+        defaultBranch: meta?.defaultBranch ?? cloned.defaultBranch,
         localPath: cloned.localPath,
         commitSha: cloned.commitSha,
-        language: meta.language ?? undefined,
+        language: meta?.language ?? undefined,
         testCommand: request.smokeCommand,
       },
     };
@@ -205,6 +238,12 @@ export class PipelineEngine {
     });
     const repoMem = await this.memory.loadRepoMemory(blackboard.repo.fullName);
     const probes = await this.memory.loadProbesHistory(blackboard.repo.fullName);
+    this.log(
+      'info',
+      'memory_recall',
+      `Loaded ${repoMem.rules.length} repo rule(s) and ${probes.length} prior probe record(s)`,
+      issueId,
+    );
 
     return setBlackboardSection(blackboard, 'memory', {
       recalledAt: new Date().toISOString(),
@@ -272,6 +311,7 @@ export class PipelineEngine {
           ...this.deps.reproduceOptions,
           stateManager: this.stateManager,
           issueId,
+          onLog: (msg, level = 'info') => this.log(level, 'evaluating', msg, issueId),
         });
         bb = proof.blackboard;
 
@@ -295,6 +335,7 @@ export class PipelineEngine {
           memory: this.memory,
           stateManager: this.stateManager,
           issueId,
+          onLog: (msg, level = 'info') => this.log(level, 'hunting', msg, issueId),
         });
         const huntResult = await hunter.run(bb);
         bb = huntResult.blackboard;
@@ -310,6 +351,7 @@ export class PipelineEngine {
           memory: this.memory,
           stateManager: this.stateManager,
           issueId,
+          onLog: (msg, level = 'info') => this.log(level, 'evaluating', msg, issueId),
         });
         const evalResult = await evaluator.evaluate(bb);
         bb = evalResult.blackboard;
@@ -376,6 +418,7 @@ export class PipelineEngine {
         };
       }
 
+      this.log('info', 'style', 'Extracting repository policies, templates, CLA/DCO rules, and merge patterns...', issueId);
       const [policy, patterns] = await Promise.all([
         extractRepoPolicy(bb.repo.localPath, {
           github: owner !== 'local' ? this.github : undefined,
@@ -388,6 +431,14 @@ export class PipelineEngine {
           repo: owner !== 'local' ? name : undefined,
         }),
       ]);
+      if (policy.requiresCLA || policy.requiresDCO) {
+        this.log(
+          'warn',
+          'style',
+          `Repo policy flags: CLA=${policy.requiresCLA}, DCO=${policy.requiresDCO}`,
+          issueId,
+        );
+      }
 
       // Mode 2 Finding Gate before localization/fix
       if (mode === 'hunt') {
@@ -436,6 +487,7 @@ export class PipelineEngine {
         ...this.deps.localizationOptions,
         stateManager: this.stateManager,
         issueId,
+        onLog: (msg, level = 'info') => this.log(level, 'localizing', msg, issueId),
       });
       bb = locRes.blackboard;
 
@@ -445,16 +497,30 @@ export class PipelineEngine {
         memory: this.memory,
         stateManager: this.stateManager,
         issueId,
+        onLog: (msg, level = 'info') => this.log(level, 'fixing', msg, issueId),
       });
       bb = fixRes.blackboard;
+      this.log(
+        'success',
+        'fixing',
+        `CodeFix complete (${fixRes.fix.edits.length} file(s) changed, probePreserved=${fixRes.probePreserved})`,
+        issueId,
+      );
 
       const verifyRes = await runVerification(bb, {
         ...this.deps.verifyOptions,
         smokeCommand: request.smokeCommand,
         stateManager: this.stateManager,
         issueId,
+        onLog: (msg, level = 'info') => this.log(level, 'verifying', msg, issueId),
       });
       bb = verifyRes.blackboard;
+      this.log(
+        verifyRes.passed ? 'success' : 'error',
+        'verifying',
+        verifyRes.verification.regressionNotes ?? (verifyRes.passed ? 'Verification passed' : 'Verification failed'),
+        issueId,
+      );
 
       if (!verifyRes.passed) {
         this.stateManager.fail(
@@ -480,6 +546,7 @@ export class PipelineEngine {
           issueId,
         });
         bb = issueDraftRes.blackboard;
+        this.log('info', 'drafting_issue', `Drafted issue: "${issueDraftRes.issueDraft.title}"`, issueId);
       }
 
       const prDraftRes = await draftPullRequest(bb, {
@@ -490,6 +557,7 @@ export class PipelineEngine {
         issueId,
       });
       bb = prDraftRes.blackboard;
+      this.log('info', 'drafting_pr', `Drafted PR: "${prDraftRes.draft.title}"`, issueId);
 
       // Update Proposal Vault with verified status & drafts
       if (bb.fix?.patchId) {
@@ -580,9 +648,18 @@ export class PipelineEngine {
         memory: this.memory,
         policy,
         dryRun,
+        onLog: (msg, level = 'info') => this.log(level, 'submit', msg, issueId),
       });
       bb = submitRes.blackboard;
 
+      this.log(
+        'success',
+        'completed',
+        submitRes.submitted
+          ? `Submitted PR #${submitRes.prNumber} (${submitRes.prUrl})`
+          : 'Completed verification and dry-run drafting',
+        issueId,
+      );
       this.stateManager.transition(issueId, 'completed', {
         reason: submitRes.submitted
           ? `Submitted PR #${submitRes.prNumber}`

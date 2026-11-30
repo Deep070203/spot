@@ -102,6 +102,7 @@ export interface RunCodeFixOptions {
   stateManager?: StateManager;
   issueId?: string;
   apiKey?: string;
+  onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
 }
 
 export interface RunCodeFixResult {
@@ -281,6 +282,7 @@ export class ToolLoopAgent {
   private readonly repoDir: string;
   private readonly probeAbsPath: string | null;
   private readonly resolvedEnv: Record<string, string>;
+  private readonly onLog?: RunCodeFixOptions['onLog'];
   private finishedPayload: {
     strategy: string;
     rationale: string;
@@ -292,10 +294,12 @@ export class ToolLoopAgent {
     repoDir: string,
     resolvedEnv: Record<string, string>,
     probeAbsPath: string | null,
+    onLog?: RunCodeFixOptions['onLog'],
   ) {
     this.repoDir = path.resolve(repoDir);
     this.resolvedEnv = resolvedEnv;
     this.probeAbsPath = probeAbsPath;
+    this.onLog = onLog;
   }
 
   get finished(): boolean {
@@ -310,6 +314,7 @@ export class ToolLoopAgent {
     switch (name) {
       case 'read_file': {
         const args = ReadFileArgsSchema.parse(rawArgs);
+        this.onLog?.(`[CodeFix] Reading ${args.path}...`);
         const abs = resolveInsideRepo(this.repoDir, args.path);
         const raw = await fs.readFile(abs, 'utf8');
         const lines = raw.split(/\r?\n/);
@@ -329,6 +334,7 @@ export class ToolLoopAgent {
         await fs.mkdir(path.dirname(abs), { recursive: true });
         await fs.writeFile(abs, args.content, 'utf8');
         this.touchedFiles.set(args.path, 'Wrote file');
+        this.onLog?.(`[CodeFix] Wrote ${args.path}`, 'info');
         return `Wrote ${args.path}`;
       }
       case 'edit_file': {
@@ -344,6 +350,7 @@ export class ToolLoopAgent {
         const updated = current.replace(args.target, args.replacement);
         await fs.writeFile(abs, updated, 'utf8');
         this.touchedFiles.set(args.path, 'Edited target block');
+        this.onLog?.(`[CodeFix] Patched ${args.path}`, 'info');
         return `Updated ${args.path}`;
       }
       case 'search_repo': {
@@ -364,6 +371,7 @@ export class ToolLoopAgent {
       }
       case 'run_command': {
         const args = RunCommandArgsSchema.parse(rawArgs);
+        this.onLog?.(`[CodeFix] Running: ${args.command}`);
         try {
           const { stdout, stderr } = await execAsync(args.command, {
             cwd: this.repoDir,
@@ -564,9 +572,11 @@ export async function runCodeFixAgent(
     repoDir,
     resolvedEnv.env,
     probeSnapshot?.probeFilePath ?? null,
+    options.onLog,
   );
 
   const primaryFile = localization?.primaryFile ?? hypothesis?.affectedFiles[0] ?? '';
+  options.onLog?.(`Starting CodeFixAgent on ${primaryFile || repoDir}...`);
   let targetSourceBlock = '';
   if (primaryFile) {
     try {

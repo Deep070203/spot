@@ -64,6 +64,7 @@ export interface BugEvaluatorAgentOptions {
   apiKey?: string;
   minConfidence?: number;
   cleanupRejectedProbes?: boolean;
+  onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
 }
 
 export interface BugEvaluatorRunResult {
@@ -169,6 +170,7 @@ export class BugEvaluatorAgent {
   private readonly apiKey?: string;
   private readonly minConfidence: number;
   private readonly cleanupRejectedProbes: boolean;
+  private readonly onLog?: BugEvaluatorAgentOptions['onLog'];
 
   constructor(options: BugEvaluatorAgentOptions = {}) {
     this.memory = options.memory;
@@ -178,6 +180,7 @@ export class BugEvaluatorAgent {
     this.apiKey = options.apiKey;
     this.minConfidence = options.minConfidence ?? MIN_EVALUATOR_CONFIDENCE;
     this.cleanupRejectedProbes = options.cleanupRejectedProbes ?? true;
+    this.onLog = options.onLog;
   }
 
   private async callPrincipalArchitect(
@@ -286,6 +289,8 @@ export class BugEvaluatorAgent {
     }
 
     // 1. Independent dynamic re-execution of probeCommand
+    this.onLog?.(`Evaluating "${hypothesis.title}" in ${primaryFile || 'repo'}...`);
+    this.onLog?.(`Independently running probe: ${probeCommand}`);
     const timeoutMs = commandTimeoutMs('probe', project.primaryLanguage);
     const execRes = await runCommandCapture(
       probeCommand,
@@ -421,6 +426,7 @@ export class BugEvaluatorAgent {
         (!review.accepted
           ? review.rationale || 'Rejected by skeptical Principal Architect review.'
           : `Confidence ${review.confidence.toFixed(2)} is below threshold ${this.minConfidence.toFixed(2)}.`);
+      this.onLog?.(`Evaluator REJECTED "${hypothesis.title}": ${rejectionReason}`, 'warn');
 
       return {
         hypothesisId: hypothesis.id,
@@ -437,6 +443,10 @@ export class BugEvaluatorAgent {
       };
     }
 
+    this.onLog?.(
+      `Evaluator APPROVED "${hypothesis.title}" (confidence=${review.confidence.toFixed(2)}, callers=${grepCallers.length})`,
+      'success',
+    );
     return {
       hypothesisId: hypothesis.id,
       accepted: true,

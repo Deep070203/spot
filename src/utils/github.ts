@@ -3,6 +3,9 @@ import path from 'node:path';
 import { Octokit } from 'octokit';
 import { simpleGit, type SimpleGit } from 'simple-git';
 
+export const DEFAULT_PRS_DIR =
+  process.env.AUTOHARNESS_REPOS_DIR || '/Users/deepshah/Downloads/PRs';
+
 export interface RepoSlug {
   owner: string;
   repo: string;
@@ -413,12 +416,19 @@ export class GitHubService {
       const rootGit = this.gitFactory();
       await rootGit.clone(remoteUrl, resolvedDir, cloneArgs);
     } else if (options.pullIfExists) {
-      const repoGit = this.gitFactory(resolvedDir);
-      await repoGit.fetch(['origin']);
-      if (options.branch) {
-        await repoGit.checkout(options.branch);
+      try {
+        const repoGit = this.gitFactory(resolvedDir);
+        const status = await repoGit.status();
+        if (status.isClean()) {
+          await repoGit.fetch(['origin']);
+          if (options.branch && status.current !== options.branch) {
+            await repoGit.checkout(options.branch);
+          }
+          await repoGit.pull();
+        }
+      } catch {
+        // Reuse existing local clone even if offline or branch has local work.
       }
-      await repoGit.pull();
     }
 
     const repoGit = this.gitFactory(resolvedDir);

@@ -22,6 +22,7 @@ export interface RunLocalizationOptions {
   apiKey?: string;
   stateManager?: StateManager;
   issueId?: string;
+  onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
 }
 
 export interface RunLocalizationResult {
@@ -134,6 +135,7 @@ export async function runLocalization(
     });
   }
 
+  options.onLog?.(`Localizing root cause for "${hypothesis.title}" (primary candidate: ${primaryFile || 'unknown'})...`);
   const [sourceContent, reachability, relatedTests] = await Promise.all([
     primaryFile
       ? fs.readFile(path.join(repoDir, primaryFile), 'utf8').catch(() => '')
@@ -270,6 +272,10 @@ export async function runLocalization(
     blackboard,
     'localization',
     localization,
+  );
+  options.onLog?.(
+    `Localized target: ${localization.primaryFile} (symbols: ${localization.symbols.join(', ') || 'none'})`,
+    'success',
   );
 
   return {

@@ -41,6 +41,7 @@ export interface RunVerificationOptions {
   smokeCommand?: string;
   runTypecheck?: boolean;
   runSuite?: boolean;
+  onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
 }
 
 export interface RunVerificationResult {
@@ -138,6 +139,7 @@ export async function runVerification(
   let reproPassedAfterFix = false;
   if (reproCommand) {
     const normalizedRepro = normalizeCommandWithVenv(reproCommand, resolvedEnv);
+    options.onLog?.(`Running reproduction probe: ${normalizedRepro}`);
     const reproCheck = await executeCheck(
       'repro_probe',
       normalizedRepro,
@@ -147,6 +149,12 @@ export async function runVerification(
     );
     checks.push(reproCheck);
     reproPassedAfterFix = reproCheck.passed;
+    options.onLog?.(
+      reproCheck.passed
+        ? 'Reproduction probe now PASSES!'
+        : `Reproduction probe still fails (exit=${reproCheck.exitCode}).`,
+      reproCheck.passed ? 'success' : 'error',
+    );
   } else {
     reproPassedAfterFix = false;
   }

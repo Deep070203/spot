@@ -23,6 +23,7 @@ import {
   commandTimeoutMs,
   detectProject,
   detectSourceHeuristics,
+  formatFileAuditHeader,
   huntExtensions,
   probeInstructions,
   resolveProbeFile,
@@ -39,6 +40,7 @@ export interface ReproduceOptions {
   stateManager?: StateManager;
   issueId?: string;
   maxRetries?: number;
+  onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
 }
 
 export interface LocalIssueAnalysis {
@@ -296,8 +298,9 @@ export async function reproduceCandidateLocally(
     for (const relFile of currentHypothesis.affectedFiles.slice(0, 3)) {
       try {
         const content = await fs.readFile(path.join(repoDir, relFile), 'utf8');
+        const header = await formatFileAuditHeader(repoDir, project, relFile, content);
         snippets.push(
-          `### ${relFile}\n\`\`\`\n${content.split(/\r?\n/).slice(0, 120).join('\n')}\n\`\`\``,
+          `### ${relFile}\n${header ? `${header}\n` : ''}\`\`\`\n${content.split(/\r?\n/).slice(0, 220).join('\n')}\n\`\`\``,
         );
       } catch {
         // Ignore unreadable file.
@@ -358,10 +361,12 @@ export async function reproduceCandidateLocally(
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     if (probeFilePath && probeContent) {
+      options.onLog?.(`Writing issue reproduction probe to ${path.relative(repoDir, probeFilePath)}...`);
       await fs.mkdir(path.dirname(probeFilePath), { recursive: true });
       await fs.writeFile(probeFilePath, probeContent, 'utf8');
     }
 
+    options.onLog?.(`Executing reproduction probe: ${probeCommand}`);
     const execRes = await runCommand(
       probeCommand,
       repoDir,

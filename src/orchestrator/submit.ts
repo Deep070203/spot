@@ -21,6 +21,7 @@ export interface SubmitPullRequestOptions {
   draftPr?: boolean;
   forkRemoteName?: string;
   force?: boolean;
+  onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
 }
 
 export interface SubmitPullRequestResult {
@@ -105,6 +106,7 @@ export async function submitPullRequest(
 
       issueNumber = createdIssue.number;
       issueUrl = createdIssue.html_url;
+      options.onLog?.(`Phase 1 complete: Created GitHub Issue #${issueNumber} (${issueUrl})`, 'success');
 
       nextBlackboard = setBlackboardSection(nextBlackboard, 'issueDraft', {
         ...nextBlackboard.issueDraft!,
@@ -222,6 +224,7 @@ export async function submitPullRequest(
     headSpec = branchName;
   }
 
+  options.onLog?.(`Pushing branch ${branchName} to ${pushRemote}...`);
   await git.push(['-u', pushRemote, branchName]);
 
   const createdPr = await options.github.withAuthFallback(async (client) => {
@@ -236,6 +239,7 @@ export async function submitPullRequest(
     });
     return data;
   });
+  options.onLog?.(`Phase 2 complete: Opened Pull Request #${createdPr.number} (${createdPr.html_url})`, 'success');
 
   nextBlackboard = setBlackboardSection(nextBlackboard, 'draft', {
     ...nextBlackboard.draft!,

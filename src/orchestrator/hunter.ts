@@ -36,6 +36,7 @@ import {
   buildProbeCommand,
   commandTimeoutMs,
   detectProject,
+  formatFileAuditHeader,
   huntExtensions,
   prepareToolchainWorkspace,
   probeInstructions,
@@ -189,6 +190,7 @@ export interface BugHunterAgentOptions {
   maxCandidatesPerRound?: number;
   runBaseline?: boolean;
   keepVerifiedProbes?: boolean;
+  onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
 }
 
 export interface BugHunterRunResult {
@@ -213,8 +215,58 @@ function extractJsonObject(raw: string): string {
   return raw.trim();
 }
 
-function computeKeywordScore(content: string): number {
+const HIGH_SIGNAL_FILENAME_KEYWORDS = [
+  'util',
+  'helper',
+  'color',
+  'split',
+  'format',
+  'config',
+  'parse',
+  'clean',
+  'type',
+  'rule',
+  'model',
+  'match',
+  'transform',
+  'sanitize',
+  'eval',
+  'score',
+  'promot',
+  'candidate',
+  'clip',
+  'term',
+  'key',
+  'path',
+  'validat',
+  'redact',
+  'calc',
+  'bound',
+  'limit',
+];
+
+const ARCHETYPE_ORACLE_GUIDE = `
+### Bug Archetypes & Probe Oracles:
+1. IEEE-754 & Numeric Boundary Inversion: NaN/Inf bypasses (< threshold evaluates to false). Probe only if a non-test caller or parser can produce non-finite floats.
+2. Sanitization & Contract Inversion: Path cleaners allowing ../ or absolute overrides. Probe must call the downstream path.Join / os.path.join caller and assert prefix containment.
+3. Extremal Slice Bounds: [:max-1] or .slice(0, max-1) when max <= 0 or rune/byte mismatch. Only valid if a non-test caller can pass non-positive width/length.
+4. Type & Nil/None Panics: NoneType attribute errors, nil map writes, Option::unwrap() on None, undefined dereference.
+5. Boolean / Fallback Inversion: \`val || default\` or \`if not val:\` overriding valid 0, false, or "".
+6. In-Place State Mutation: Mutating caller-supplied slices, dicts, or options objects.
+7. Empty Collection / Missing Key Indexing: Accessing [0] or dict[key] without emptiness/existence guard.
+8. Unchecked Errors & Swallowed Nil Returns: Returning (nil, nil) or uninitialized state leading to caller crash.
+9. Zero-State Clamp: \`len - 1\` when collection length N == 0 underflows to -1. Oracle: initialize empty state, invoke action, assert index >= 0.
+10. Default Bucket Partitioning: Unassigned keys falling into "" / None bucket and leaking across sessions/tenants. Oracle: Metamorphic Isolation Oracle with 2 distinct empty-key records.
+11. Hot-Loop Algorithmic Complexity: Sorting, regex compiling, or JSON parsing inside streaming loops. Oracle: Timing Scaling Oracle (N1=50 vs N2=2500).
+12. Framework I/O Abstraction Bypass: Writing to global stdout/print/console.log instead of cmd.OutOrStdout()/click.echo(). Oracle: Stream Redirection Oracle.
+13. Concurrency Liveness & Deadlocks: Unbounded channel receive or queue.get() without timeout/context. Oracle: Watchdog Timeout Oracle.`.trim();
+
+function computeKeywordScore(content: string, relPath = ''): number {
   let score = 0;
+  const lowerPath = relPath.toLowerCase();
+  if (HIGH_SIGNAL_FILENAME_KEYWORDS.some((k) => lowerPath.includes(k))) {
+    score += 2;
+  }
   for (const kw of HIGH_SIGNAL_KEYWORDS) {
     const re = new RegExp(`\\b${kw}\\b`, 'gi');
     const matches = content.match(re);
@@ -273,8 +325,64 @@ async function runShellCommand(
   }
 }
 
-async function collectGitFileChurn(repoDir: string): Promise<Map<string, number>> {
-  const churn = new Map<string, number>();
+async function collectGitFileChurn(repoDir: string): Promise<{
+  churnCounts: Map<string, number>;
+  recentCommits: { hash: string; message: string; diffStat: string }[];
+  recentChurnedFiles: Set<string>;
+}> {
+  const churnCounts = new Map<string, number>();
+  const recentCommits: { hash: string; message: string; diffStat: string }[] = [];
+  const recentChurnedFiles = new Set<string>();
+
+  try {
+    const { stdout: logRecent } = await execFileAsync(
+      'git',
+      ['log', '-n', '10', '--pretty=format:%H|%s', '--no-merges'],
+      { cwd: repoDir, maxBuffer: 5 * 1024 * 1024 },
+    );
+
+    for (const line of logRecent.split(/\r?\n/)) {
+      const sep = line.indexOf('|');
+      if (sep <= 0) continue;
+      const hash = line.slice(0, sep).trim();
+      const message = line.slice(sep + 1).trim();
+      if (!hash || !message) continue;
+
+      let diffStat = '';
+      try {
+        const { stdout: statOut } = await execFileAsync(
+          'git',
+          ['show', hash, '--stat', '--oneline'],
+          { cwd: repoDir, maxBuffer: 2 * 1024 * 1024 },
+        );
+        diffStat = statOut;
+        for (const fl of statOut.split(/\r?\n/).slice(1)) {
+          const m = fl.trim().match(/^([^\s|]+)\s*\|/);
+          if (m?.[1]) {
+            const filename = m[1].trim().replace(/\\/g, '/');
+            if (
+              !filename.startsWith('.') &&
+              !filename.includes('test') &&
+              !filename.startsWith('docs/')
+            ) {
+              recentChurnedFiles.add(filename);
+            }
+          }
+        }
+      } catch {
+        // Ignore show errors on shallow commits.
+      }
+
+      recentCommits.push({
+        hash,
+        message,
+        diffStat: diffStat.slice(0, 500),
+      });
+    }
+  } catch {
+    // Repo may have no commit history yet.
+  }
+
   try {
     const { stdout } = await execFileAsync(
       'git',
@@ -284,13 +392,14 @@ async function collectGitFileChurn(repoDir: string): Promise<Map<string, number>
     for (const line of stdout.split(/\r?\n/)) {
       const clean = line.trim().replace(/\\/g, '/');
       if (clean) {
-        churn.set(clean, (churn.get(clean) ?? 0) + 1);
+        churnCounts.set(clean, (churnCounts.get(clean) ?? 0) + 1);
       }
     }
   } catch {
     // Repo may have no commit history yet.
   }
-  return churn;
+
+  return { churnCounts, recentCommits, recentChurnedFiles };
 }
 
 export class BugHunterAgent {
@@ -303,6 +412,7 @@ export class BugHunterAgent {
   private readonly maxCandidatesPerRound: number;
   private readonly runBaseline: boolean;
   private readonly keepVerifiedProbes: boolean;
+  private readonly onLog?: BugHunterAgentOptions['onLog'];
 
   constructor(options: BugHunterAgentOptions = {}) {
     this.memory = options.memory;
@@ -310,10 +420,15 @@ export class BugHunterAgent {
     this.issueId = options.issueId;
     this.completionFn = options.completionFn;
     this.apiKey = options.apiKey;
-    this.maxFiles = options.maxFiles ?? 25;
+    this.maxFiles = options.maxFiles ?? 80;
     this.maxCandidatesPerRound = options.maxCandidatesPerRound ?? 3;
     this.runBaseline = options.runBaseline ?? true;
     this.keepVerifiedProbes = options.keepVerifiedProbes ?? true;
+    this.onLog = options.onLog;
+  }
+
+  private log(message: string, level: 'info' | 'warn' | 'error' | 'success' = 'info'): void {
+    this.onLog?.(message, level);
   }
 
   private async callLlm(
@@ -489,9 +604,11 @@ export class BugHunterAgent {
     let retried = false;
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
+      this.log(`Writing probe to ${path.relative(repoDir, probeFilePath)} (attempt ${attempt}/2)...`);
       await fs.mkdir(path.dirname(probeFilePath), { recursive: true });
       await fs.writeFile(probeFilePath, currentProbeCode, 'utf8');
 
+      this.log(`Executing probe: ${probeSpec.command}`);
       const execRes = await runShellCommand(
         probeSpec.command,
         probeSpec.cwd,
@@ -615,20 +732,27 @@ export class BugHunterAgent {
       });
     }
 
+    this.log(`Starting autonomous bug hunt in ${blackboard.repo.fullName} (${repoDir})...`);
+
     const [project, workspace, repoMemory, probeHistory] = await Promise.all([
       detectProject(repoDir),
       prepareToolchainWorkspace(repoDir),
       this.memory ? this.memory.loadRepoMemory(blackboard.repo.fullName) : Promise.resolve(null),
       this.memory ? this.memory.loadProbesHistory(blackboard.repo.fullName) : Promise.resolve([]),
     ]);
+    this.log(`Project language: ${project.primaryLanguage} (runner=${project.testRunner})`);
 
-    const [initialScope, churnMap] = await Promise.all([
+    const [initialScope, gitChurn] = await Promise.all([
       selectHuntScope(repoDir, {
         extensions: huntExtensions(project),
         maxFiles: this.maxFiles,
       }),
       collectGitFileChurn(repoDir),
     ]);
+    const { churnCounts: churnMap, recentCommits, recentChurnedFiles } = gitChurn;
+    if (recentCommits.length > 0) {
+      this.log(`Fetched ${recentCommits.length} recent non-merge commits (${recentChurnedFiles.size} recently churned files).`);
+    }
 
     let scope = initialScope;
     if (scope.selectedFiles.length === 0) {
@@ -648,6 +772,10 @@ export class BugHunterAgent {
       workspace.env.env,
       scope.totalTrackedFiles,
     );
+    this.log(
+      `Baseline check complete: build=${String(baseline.buildPassed ?? 'n/a')}, tests=${String(baseline.testsPassed ?? 'n/a')}`,
+      baseline.buildPassed === false ? 'warn' : 'info',
+    );
 
     const rankedFiles: RankedHuntCandidate[] = [];
     const groundedFiles: GroundedFile[] = [];
@@ -664,8 +792,9 @@ export class BugHunterAgent {
       fileSnippets.set(relFile, content);
 
       const mining = await mineFilePatterns(absFile, content);
-      const churnScore = churnMap.get(relFile) ?? 0;
-      const keywordScore = computeKeywordScore(content);
+      const recentBoost = recentChurnedFiles.has(relFile) ? 10 : 0;
+      const churnScore = (churnMap.get(relFile) ?? 0) + recentBoost;
+      const keywordScore = computeKeywordScore(content, relFile);
       const totalScore = mining.score * 3 + churnScore * 2 + keywordScore;
 
       rankedFiles.push({
@@ -717,9 +846,9 @@ export class BugHunterAgent {
         .map((p) => p.signature),
     );
 
-    const formatDigest = (files: RankedHuntCandidate[]) =>
-      files
-        .map((candidate) => {
+    const formatDigest = async (files: RankedHuntCandidate[]) => {
+      const blocks = await Promise.all(
+        files.map(async (candidate) => {
           const raw = fileSnippets.get(candidate.filePath) ?? '';
           const numbered = raw
             .split(/\r?\n/)
@@ -727,13 +856,21 @@ export class BugHunterAgent {
             .map((line, idx) => `${idx + 1}: ${line}`)
             .join('\n')
             .slice(0, 4000);
+          const fileHeader = await formatFileAuditHeader(
+            repoDir,
+            project,
+            candidate.filePath,
+            raw,
+          );
           const astSummary = candidate.mining.findings
             .slice(0, 5)
             .map((f) => `  - L${f.line} [${f.kind}] ${f.message}`)
             .join('\n');
-          return `### ${candidate.filePath} (score=${candidate.totalScore}, churn=${candidate.churnScore}, ast=${candidate.astScore}, kw=${candidate.keywordScore})\n${astSummary ? `AST Findings:\n${astSummary}\n` : ''}\`\`\`\n${numbered}\n\`\`\``;
-        })
-        .join('\n\n');
+          return `### ${candidate.filePath} (score=${candidate.totalScore}, churn=${candidate.churnScore}, ast=${candidate.astScore}, kw=${candidate.keywordScore})\n${fileHeader ? `${fileHeader}\n` : ''}${astSummary ? `AST Findings:\n${astSummary}\n` : ''}\`\`\`\n${numbered}\n\`\`\``;
+        }),
+      );
+      return blocks.join('\n\n');
+    };
 
     const behavioralRulesText = [
       ...DEFAULT_GLOBAL_RULES,
@@ -746,6 +883,18 @@ export class BugHunterAgent {
     const notes: string[] = [];
     let probeRetriesUsed = 0;
 
+    this.log(
+      `Ranked ${rankedFiles.length} candidate files. Top targets: ${rankedFiles.slice(0, 5).map((f) => f.filePath).join(', ') || 'none'}`,
+    );
+
+    const recentCommitsSummary =
+      recentCommits.length > 0
+        ? recentCommits
+            .slice(0, 6)
+            .map((c) => `- ${c.hash.slice(0, 7)}: ${c.message}`)
+            .join('\n')
+        : 'No recent commits found.';
+
     for (const roundSpec of AUDIT_ROUNDS) {
       const batchStart = ((roundSpec.round - 1) * 3) % Math.max(1, rankedFiles.length);
       const batchSlice =
@@ -753,7 +902,10 @@ export class BugHunterAgent {
           ? rankedFiles
           : rankedFiles.slice(batchStart, batchStart + 3);
       const roundFiles = batchSlice.length > 0 ? batchSlice : rankedFiles.slice(0, 4);
-      const contextDigest = formatDigest(roundFiles);
+      this.log(
+        `[Audit Round ${roundSpec.round}/4: ${roundSpec.name}] Auditing ${roundFiles.map((f) => f.filePath).join(', ')}`,
+      );
+      const contextDigest = await formatDigest(roundFiles);
 
       const prompt = [
         `Spot BugHunter Round ${roundSpec.round}/4: ${roundSpec.name}`,
@@ -761,7 +913,11 @@ export class BugHunterAgent {
         '',
         auditNote(project, workspace.heuristics),
         '',
+        ARCHETYPE_ORACLE_GUIDE,
+        '',
         probeInstructions(project, undefined, workspace.heuristics),
+        '',
+        `Recent Commit Context:\n${recentCommitsSummary}`,
         '',
         `Behavioral Rules:\n- ${uniqueRules.join('\n- ')}`,
         repoMemory && repoMemory.pitfalls.length > 0
@@ -814,6 +970,7 @@ export class BugHunterAgent {
           continue;
         }
 
+        this.log(`Hypothesis formulated: "${candidate.title}" in ${candidate.targetFile}`);
         const probeResult = await this.executeProbeWithOneRetry({
           blackboard: nextBlackboard,
           repoDir,
@@ -859,6 +1016,7 @@ export class BugHunterAgent {
         }
 
         if (probeResult.valid) {
+          this.log(`Confirmed failing probe for "${candidate.title}" (${probeResult.probeCommand})`, 'success');
           hypotheses.push({
             id: hypothesisId,
             title: candidate.title,
@@ -879,6 +1037,10 @@ export class BugHunterAgent {
             probeOutput: probeResult.probeOutput,
           });
         } else {
+          this.log(
+            `Probe rejected for "${candidate.title}": [${probeResult.assessment.category}] ${probeResult.assessment.reason}`,
+            'warn',
+          );
           notes.push(
             `Probe rejected for "${candidate.title}": [${probeResult.assessment.category}] ${probeResult.assessment.reason}`,
           );
