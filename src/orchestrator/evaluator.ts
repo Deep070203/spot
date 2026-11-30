@@ -328,7 +328,7 @@ export class BugEvaluatorAgent {
         ? gitGrepUpstreamCallers(repoDir, targetSymbol, primaryFile)
         : Promise.resolve([]),
       targetSymbol && primaryFile
-        ? assessReachability(repoDir, primaryFile, targetSymbol)
+        ? assessReachability(repoDir, primaryFile, targetSymbol, { probeContent })
         : Promise.resolve(null),
     ]);
 

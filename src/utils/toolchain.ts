@@ -1,11 +1,17 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import {
   normalizeCommandWithVenv,
   resolveRepoEnv,
   type ResolvedRepoEnv,
 } from './env.js';
 import { isHuntSource } from './hunt-scope.js';
+
+const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
 
 export type ProjectLanguage =
   | 'python'
@@ -140,6 +146,7 @@ export interface AssessReachabilityOptions {
   files?: Record<string, string>;
   candidateFiles?: string[];
   maxFiles?: number;
+  probeContent?: string;
 }
 
 const EXTENSIONS_BY_LANGUAGE: Record<ProjectLanguage, string[]> = {
@@ -642,6 +649,39 @@ export function probeInstructions(
   return common.join('\n');
 }
 
+async function resolveOwnTsxBin(): Promise<string | null> {
+  try {
+    const pkgJson = require.resolve('tsx/package.json');
+    const cliPath = path.join(path.dirname(pkgJson), 'dist', 'cli.mjs');
+    return (await fileExists(cliPath)) ? cliPath : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function findGoModuleRoot(
+  repoDir: string,
+  targetFile?: string,
+): Promise<{ modDir: string; relPkg: string } | null> {
+  if (!targetFile) return null;
+  const resolvedRepo = path.resolve(repoDir);
+  const targetDir = path.dirname(path.resolve(resolvedRepo, targetFile));
+  let cursor = targetDir;
+  while (cursor === resolvedRepo || cursor.startsWith(`${resolvedRepo}${path.sep}`)) {
+    if (await fileExists(path.join(cursor, 'go.mod'))) {
+      const modDir = path.relative(resolvedRepo, cursor).replace(/\\/g, '/') || '.';
+      const relPkgRaw = path.relative(cursor, targetDir).replace(/\\/g, '/') || '.';
+      return {
+        modDir,
+        relPkg: relPkgRaw === '.' ? '.' : `./${relPkgRaw}`,
+      };
+    }
+    if (cursor === resolvedRepo) break;
+    cursor = path.dirname(cursor);
+  }
+  return null;
+}
+
 export async function prepareToolchainWorkspace(
   repoDir: string,
   project?: DetectedProject,
@@ -653,7 +693,43 @@ export async function prepareToolchainWorkspace(
   ]);
 
   const notes = [...heuristics.notes];
-  let ready = resolvedProject.primaryLanguage !== 'unknown';
+
+  // Auto-run `make ensure-placeholder` if present in repo Makefiles (depth <= 3).
+  async function scanMakefiles(dir: string, depth: number): Promise<void> {
+    if (depth > 3) return;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'vendor') {
+        continue;
+      }
+      const full = path.join(dir, entry.name);
+      if (entry.isFile() && entry.name === 'Makefile') {
+        const content = await readTextIfExists(full);
+        if (content && /^ensure-placeholder:/m.test(content)) {
+          try {
+            await execFileAsync('make', ['ensure-placeholder'], {
+              cwd: dir,
+              timeout: 30_000,
+              env: env.env,
+            });
+            notes.push(`Executed \`make ensure-placeholder\` in ${path.relative(resolvedProject.repoDir, dir) || '.'}`);
+          } catch {
+            // Non-fatal if make target fails in partial env.
+          }
+        }
+      } else if (entry.isDirectory()) {
+        await scanMakefiles(full, depth + 1);
+      }
+    }
+  }
+  await scanMakefiles(resolvedProject.repoDir, 0);
+
+  const ready = resolvedProject.primaryLanguage !== 'unknown';
   if (!ready) {
     notes.push('No recognized language manifest found; falling back to generic heuristics.');
   }
@@ -735,9 +811,12 @@ export async function buildProbeCommand(
     case 'typescript': {
       const localTsx = path.join(resolvedRepo, 'node_modules', '.bin', 'tsx');
       if (await fileExists(localTsx)) {
-        command = `${localTsx} ${relProbe}`;
+        command = `"${localTsx}" ${relProbe}`;
       } else {
-        command = `npx tsx ${relProbe}`;
+        const ownTsx = await resolveOwnTsxBin();
+        command = ownTsx
+          ? `node "${ownTsx}" ${relProbe}`
+          : `node --experimental-strip-types ${relProbe}`;
       }
       break;
     }
@@ -746,18 +825,29 @@ export async function buildProbeCommand(
       break;
     }
     case 'go': {
-      const relDir = path.posix.dirname(relProbe.replace(/\\/g, '/'));
-      const pkgTarget = relDir === '.' ? '.' : `./${relDir}`;
+      const goMod = await findGoModuleRoot(resolvedRepo, relProbe);
       const runFlag = options.testName ? `-run ${options.testName} ` : '';
-      command = `go test -v ${runFlag}${pkgTarget}`;
+      if (goMod && goMod.modDir !== '.') {
+        command = `go test -C "${goMod.modDir}" -v -count=1 ${runFlag}${goMod.relPkg}`;
+      } else {
+        const relDir = path.posix.dirname(relProbe.replace(/\\/g, '/'));
+        const pkgTarget = relDir === '.' ? '.' : `./${relDir}`;
+        command = `go test -v ${runFlag}${pkgTarget}`;
+      }
       break;
     }
     case 'rust': {
       const rustPkg = await rustPackage(resolvedRepo, resolvedProbe);
       const pkgName = options.rustPackageName ?? rustPkg.packageName;
       const testStem = path.basename(resolvedProbe, '.rs');
-      const pkgFlag = rustPkg.isWorkspace || options.rustPackageName ? `-p ${pkgName} ` : '';
-      command = `cargo test ${pkgFlag}--test ${testStem} -- --nocapture`;
+      const relManifest = path.relative(resolvedRepo, rustPkg.manifestPath).replace(/\\/g, '/');
+      if (rustPkg.isWorkspace || options.rustPackageName) {
+        command = `cargo test -p ${pkgName} --test ${testStem} -- --nocapture`;
+      } else if (relManifest && relManifest !== 'Cargo.toml') {
+        command = `cargo test --manifest-path "${relManifest}" --test ${testStem} -- --nocapture`;
+      } else {
+        command = `cargo test --test ${testStem} -- --nocapture`;
+      }
       break;
     }
     default: {
@@ -792,11 +882,67 @@ export function isEnvironmentalProbeFailure(output: string): {
   return { isEnvironmental: false, isRemoteAuth: false };
 }
 
+const FAKE_STAND_IN_RE =
+  /\b(?:MagicMock|AsyncMock|NonCallableMock|PropertyMock|unittest\.mock|monkeypatch|mocker|@patch)\b|(?:^|\n)\s*(?:class|struct|type)\s+\w*(?:Mock|Fake|Stub|Dummy)\w*/;
+
+function standInsDefinedByProbe(source: string): string[] {
+  const names = new Set<string>();
+  for (const m of source.matchAll(/^\s*(?:class|struct)\s+([A-Za-z_]\w*)/gm)) {
+    if (m[1]) names.add(m[1]);
+  }
+  for (const m of source.matchAll(/^\s*type\s+([A-Za-z_]\w*)\s+struct\b/gm)) {
+    if (m[1]) names.add(m[1]);
+  }
+  for (const m of source.matchAll(/\btype\(\s*["']([A-Za-z_]\w*)["']/g)) {
+    if (m[1]) names.add(m[1]);
+  }
+  return [...names];
+}
+
+function isBehaviorAssertionOutput(trace: string): boolean {
+  return /AssertionError|ERR_ASSERTION|--- FAIL:|assertion failed|assertion `left|left:\s*|right:\s*|expected\b.*\breceived\b|FAILED \(failures=\d+\)/i.test(
+    trace,
+  );
+}
+
+function traceEntersTarget(trace: string, targetFile: string): boolean {
+  const normTarget = targetFile.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normTrace = trace.replace(/\\/g, '/');
+  if (normTrace.includes(normTarget)) return true;
+  const parts = normTarget.split('/').filter(Boolean);
+  if (parts.length >= 2 && normTrace.includes(parts.slice(-2).join('/'))) return true;
+  const base = path.posix.basename(normTarget);
+  return base.length > 3 && normTrace.includes(`/${base}`);
+}
+
+function probeTouchesLibrary(probeContent: string, targetFile?: string): boolean {
+  if (targetFile) {
+    const stem = path.posix.basename(targetFile).replace(/\.[^.]+$/, '');
+    if (stem.length >= 3 && probeContent.toLowerCase().includes(stem.toLowerCase())) {
+      return true;
+    }
+  }
+  const ignored =
+    /^(assert|expect|require|check|refute|it|test|describe|fatal|errorf|fatalf|error|log|logf|run|skip|equal|strictEqual|deepStrictEqual)$/i;
+  for (const match of probeContent.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+    if (match[1] && !ignored.test(match[1])) return true;
+  }
+  return false;
+}
+
 function detectMockStandin(
   probeContent: string,
   targetFile?: string,
   targetSymbol?: string,
 ): { isMockStandin: boolean; reason?: string } {
+  const explicitFake = probeContent.match(FAKE_STAND_IN_RE)?.[0]?.trim();
+  if (explicitFake) {
+    return {
+      isMockStandin: true,
+      reason: `Probe defines or uses a mock stand-in (${explicitFake}) instead of real repository code.`,
+    };
+  }
+
   const hasRealImport = (() => {
     const importLines = probeContent
       .split(/\r?\n/)
@@ -932,6 +1078,50 @@ export function assessProbeFailure(
       valid: false,
       category: 'insufficient_evidence',
       reason: 'Probe exited non-zero without producing any stdout/stderr trace.',
+      environmental: false,
+      mockStandin: false,
+    };
+  }
+
+  if (input.probeContent) {
+    const citedStandIn = standInsDefinedByProbe(input.probeContent).find(
+      (name) =>
+        combinedOutput.includes(`'${name}'`) ||
+        combinedOutput.includes(`"${name}"`) ||
+        new RegExp(`\\b${name}\\b.*(?:object|type|struct)`).test(combinedOutput),
+    );
+    if (citedStandIn) {
+      return {
+        valid: false,
+        category: 'mock_standin',
+        reason: `Failure trace cites probe-defined stand-in type "${citedStandIn}" rather than a library bug.`,
+        environmental: false,
+        mockStandin: true,
+      };
+    }
+  }
+
+  const isAssertion = isBehaviorAssertionOutput(combinedOutput);
+  if (isAssertion && input.probeContent && !probeTouchesLibrary(input.probeContent, input.targetFile)) {
+    return {
+      valid: false,
+      category: 'insufficient_evidence',
+      reason: 'Assertion does not call the target library (constant assertion is not a bug).',
+      environmental: false,
+      mockStandin: false,
+    };
+  }
+
+  if (
+    !isAssertion &&
+    input.targetFile &&
+    input.probeFilePath &&
+    !traceEntersTarget(combinedOutput, input.targetFile)
+  ) {
+    return {
+      valid: false,
+      category: 'insufficient_evidence',
+      reason: `Failure traceback never entered target file "${input.targetFile}".`,
       environmental: false,
       mockStandin: false,
     };
@@ -1119,7 +1309,7 @@ export async function assessReachability(
   }
 
   const hasEntrypointCaller = callers.some((c) => c.isEntrypoint);
-  const reachable =
+  let reachable =
     definedInTarget &&
     (callers.length > 0 || isTargetEntrypoint || isExported);
 
@@ -1134,6 +1324,55 @@ export async function assessReachability(
     reason = `Symbol "${targetSymbol}" is part of the exported public surface of "${normalizedTarget}".`;
   } else {
     reason = `Unexported symbol "${targetSymbol}" in "${normalizedTarget}" has zero static callers in production source.`;
+  }
+
+  if (reachable && options.probeContent) {
+    const probe = options.probeContent;
+    const nonFiniteInProbe =
+      /math\.NaN\s*\(|math\.Inf\s*\(|float\(\s*['"](?:nan|[-+]?inf)['"]\s*\)|Number\.NaN\b|f(?:32|64)::NAN\b|f(?:32|64)::INFINITY\b|(?:[(,]\s*)NaN\s*[,)]|(?:[(,]\s*)Infinity\s*[,)]/;
+    const nonFiniteProducer =
+      /math\.NaN\s*\(|math\.Inf\s*\(|float\(\s*['"](?:nan|[-+]?inf)['"]\s*\)|Number\.NaN\b|f(?:32|64)::NAN\b|strconv\.ParseFloat\s*\(|parseFloat\s*\(|ParseFloat\s*\(/;
+    if (nonFiniteInProbe.test(probe)) {
+      const relevantSources = [targetContent];
+      for (const caller of callers) {
+        const c = await getContent(caller.file);
+        if (c) relevantSources.push(c);
+      }
+      if (!nonFiniteProducer.test(relevantSources.join('\n'))) {
+        reachable = false;
+        reason =
+          'Probe injects NaN/Inf directly, and no non-test caller or parser in production code produces non-finite floats.';
+      }
+    }
+
+    const negOrZeroArg = new RegExp(`\\b${escapedSym}\\s*\\([^)]*\\b(?:-?\\d+)\\b`).exec(probe);
+    if (reachable && negOrZeroArg && callers.length > 0) {
+      const probeUsesNonPositive = new RegExp(
+        `\\b${escapedSym}\\s*\\([^)]*(?:,\\s*(?:0|-\\d+)\\s*[,)])`,
+      ).test(probe);
+      if (probeUsesNonPositive) {
+        const allPositiveLiterals = callers.every((c) =>
+          /,\s*[1-9]\d*\s*[,)]/.test(c.snippet),
+        );
+        if (allPositiveLiterals) {
+          reachable = false;
+          reason = `Every non-test caller of "${targetSymbol}" passes a positive literal; non-positive bound in probe is unreachable.`;
+        }
+      }
+    }
+
+    const traversalInProbe = /\.\.\/|\.\.\\/.test(probe);
+    const joinerRe =
+      /path\.Join\s*\(|filepath\.Join\s*\(|path\.join\s*\(|os\.path\.join\s*\(|os\.path\.normpath\s*\(|Path::new\b/;
+    if (reachable && traversalInProbe && !joinerRe.test(probe) && !joinerRe.test(targetContent)) {
+      const callerJoins = (
+        await Promise.all(callers.map((c) => getContent(c.file)))
+      ).some((src) => Boolean(src && joinerRe.test(src)));
+      if (callerJoins) {
+        reachable = false;
+        reason = `Probe passes traversal input to "${targetSymbol}" without asserting on the downstream joined path.`;
+      }
+    }
   }
 
   return {

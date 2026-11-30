@@ -204,6 +204,23 @@ describe('Phase 2: GitHubService', () => {
               };
             },
           },
+          issues: {
+            get: async ({ issue_number }: { issue_number: number }) => ({
+              data: {
+                number: issue_number,
+                title: `Direct issue #${issue_number}`,
+                body: 'Detailed bug report',
+                state: 'open',
+                labels: [{ name: 'bug' }],
+                url: `https://api.github.com/repos/org/app/issues/${issue_number}`,
+                html_url: `https://github.com/org/app/issues/${issue_number}`,
+                user: { login: 'alice' },
+                created_at: '2026-01-01T00:00:00Z',
+                updated_at: '2026-01-02T00:00:00Z',
+                comments: 3,
+              },
+            }),
+          },
           pulls: {
             get: async () => ({ data: 'diff --git a/a.ts b/a.ts\n+fix' }),
             listFiles: async () => ({
@@ -280,6 +297,10 @@ describe('Phase 2: GitHubService', () => {
     const templates = await gh.getTemplates('org', 'app');
     assert.equal(templates.prTemplates.length, 1);
     assert.equal(templates.prTemplates[0]?.content, '## Summary');
+
+    const directIssue = await gh.getIssue('org', 'app', 456);
+    assert.equal(directIssue.number, 456);
+    assert.equal(directIssue.title, 'Direct issue #456');
   });
 });
 

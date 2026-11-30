@@ -277,4 +277,68 @@ describe('Phase 4: Anti-False-Positive Filter & Static Reachability', () => {
     assert.equal(unreachable.isExported, false);
     assert.equal(unreachable.callers.length, 0);
   });
+
+  it('rejects probe-invented NaN, positive-literal-only slices, and unentered traces', async () => {
+    const nanFiles: Record<string, string> = {
+      'src/score.ts': `export function promote(score: number): boolean { return score >= 0.6; }`,
+      'src/runner.ts': `import { promote } from './score.js'; export function check(n: number) { return promote(n); }`,
+    };
+    const nanReach = await assessReachability(
+      '/tmp/fake-nan',
+      'src/score.ts',
+      'promote',
+      {
+        files: nanFiles,
+        probeContent: `import { promote } from './score.js'; if (promote(Number.NaN)) throw new Error('nan');`,
+      },
+    );
+    assert.equal(nanReach.reachable, false);
+    assert.match(nanReach.reason, /NaN\/Inf/i);
+
+    const sliceFiles: Record<string, string> = {
+      'src/clip.ts': `export function clipLine(s: string, max: number) { return s.slice(0, max - 1); }`,
+      'src/ui.ts': `import { clipLine } from './clip.js'; export const render = (s: string) => clipLine(s, 40);`,
+    };
+    const sliceReach = await assessReachability(
+      '/tmp/fake-slice',
+      'src/clip.ts',
+      'clipLine',
+      {
+        files: sliceFiles,
+        probeContent: `import { clipLine } from './clip.js'; clipLine('hello', 0);`,
+      },
+    );
+    assert.equal(sliceReach.reachable, false);
+    assert.match(sliceReach.reason, /positive literal/i);
+
+    const noTargetTrace = assessProbeFailure({
+      language: 'python',
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Traceback (most recent call last):\n  File "probe.py", line 2\nTypeError: probe bug',
+      probeFilePath: 'tests/probe.py',
+      targetFile: 'src/demo/lists.py',
+      targetSymbol: 'first',
+      probeContent: `from demo.lists import first\nraise TypeError('probe bug')`,
+    });
+    assert.equal(noTargetTrace.valid, false);
+    assert.match(noTargetTrace.reason, /never entered/i);
+
+    const nestedGoDir = await makeTempDir('spot-nested-go-');
+    await fs.mkdir(path.join(nestedGoDir, 'cli', 'beacon', 'internal', 'learning'), { recursive: true });
+    await fs.writeFile(path.join(nestedGoDir, 'cli', 'beacon', 'go.mod'), 'module github.com/acme/beacon\n\ngo 1.23\n');
+    await fs.writeFile(path.join(nestedGoDir, 'cli', 'beacon', 'internal', 'learning', 'cand.go'), 'package learning\n');
+    const nestedProject = {
+      ...(await detectProject(nestedGoDir)),
+      primaryLanguage: 'go' as const,
+    };
+    const nestedCmd = await buildProbeCommand(
+      nestedGoDir,
+      nestedProject,
+      'cli/beacon/internal/learning/hunted_probe_test.go',
+      { testName: 'TestHuntedProbe' },
+    );
+    assert.match(nestedCmd.command, /-C "cli\/beacon"/);
+    assert.match(nestedCmd.command, /\.\/internal\/learning/);
+  });
 });

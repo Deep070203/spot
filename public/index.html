@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>Spot — Autonomous Proof-First Bug & PR Control Center</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <div>
+          <h1 class="brand-title">Spot Control Center</h1>
+          <p class="brand-subtitle">Proof-First Bug Hunter · Evaluator · CodeFix · PR Pipeline</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="pill model-pill" id="model-badge">muse-ember-1.0</span>
+        <span class="pill sse-pill" id="sse-status" data-state="connecting">SSE: Connecting</span>
+        <button type="button" class="btn btn-secondary" id="open-rules-btn">Behavioral Rules</button>
+        <button type="button" class="btn btn-secondary" id="open-vault-btn">Patch Vault</button>
+        <button type="button" class="btn btn-ghost" id="reset-btn">Reset</button>
+      </div>
+    </header>
+
+    <section class="launch-panel" aria-label="Pipeline Run Controls">
+      <form id="run-form" class="run-form">
+        <label class="field field-repo">
+          <span>Repository (owner/repo or local path)</span>
+          <input id="repo-input" name="repo" type="text" placeholder="e.g. expressjs/express" required autocomplete="off">
+        </label>
+        <label class="field field-issue">
+          <span>Issue # (optional)</span>
+          <input id="issue-input" name="issueNumber" type="number" min="1" placeholder="Hunt if empty">
+        </label>
+        <label class="field field-smoke">
+          <span>Smoke Command (optional)</span>
+          <input id="smoke-input" name="smokeCommand" type="text" placeholder="npm test / pytest">
+        </label>
+        <div class="run-toggles">
+          <label class="checkbox-label">
+            <input id="auto-approve-input" type="checkbox">
+            <span>Auto-approve non-CLA</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="publish-input" type="checkbox">
+            <span>Publish to GitHub</span>
+          </label>
+        </div>
+        <button type="submit" class="btn btn-primary" id="start-run-btn">Run Pipeline</button>
+      </form>
+
+      <div class="quick-chips" role="group" aria-label="Quick-select repositories">
+        <span class="chips-label">Quick select:</span>
+        <button type="button" class="chip" data-repo="expressjs/express">expressjs/express</button>
+        <button type="button" class="chip" data-repo="pallets/flask">pallets/flask</button>
+        <button type="button" class="chip" data-repo="fastapi/fastapi">fastapi/fastapi</button>
+        <button type="button" class="chip" data-repo="lodash/lodash">lodash/lodash</button>
+      </div>
+    </section>
+
+    <nav class="stepper" aria-label="6-stage pipeline progress">
+      <div class="step" data-step="0">
+        <span class="step-index">1</span>
+        <div class="step-meta">
+          <span class="step-title">Ingest &amp; Recall</span>
+          <span class="step-sub">Clone &amp; memory</span>
+        </div>
+      </div>
+      <div class="step" data-step="1">
+        <span class="step-index">2</span>
+        <div class="step-meta">
+          <span class="step-title">Ground &amp; Hunt</span>
+          <span class="step-sub">AST + churn audit</span>
+        </div>
+      </div>
+      <div class="step" data-step="2">
+        <span class="step-index">3</span>
+        <div class="step-meta">
+          <span class="step-title">Evaluate &amp; Gate</span>
+          <span class="step-sub">Dynamic proof</span>
+        </div>
+      </div>
+      <div class="step" data-step="3">
+        <span class="step-index">4</span>
+        <div class="step-meta">
+          <span class="step-title">Localize &amp; Fix</span>
+          <span class="step-sub">ToolLoopAgent</span>
+        </div>
+      </div>
+      <div class="step" data-step="4">
+        <span class="step-index">5</span>
+        <div class="step-meta">
+          <span class="step-title">Verify QA</span>
+          <span class="step-sub">Probe + suite</span>
+        </div>
+      </div>
+      <div class="step" data-step="5">
+        <span class="step-index">6</span>
+        <div class="step-meta">
+          <span class="step-title">Draft &amp; Submit</span>
+          <span class="step-sub">Vault &amp; PR</span>
+        </div>
+      </div>
+    </nav>
+
+    <section class="gate-banner" id="gate-banner" hidden aria-live="polite">
+      <div class="gate-header">
+        <div>
+          <span class="gate-badge" id="gate-badge">HUMAN REVIEW GATE</span>
+          <h2 class="gate-title" id="gate-title">Awaiting Decision</h2>
+        </div>
+        <div class="gate-actions">
+          <button type="button" class="btn btn-danger" id="gate-reject-btn">Reject</button>
+          <button type="button" class="btn btn-success" id="gate-approve-btn">Approve &amp; Continue</button>
+        </div>
+      </div>
+      <pre class="gate-summary" id="gate-summary"></pre>
+      <div class="gate-feedback" style="margin-top: 8px;">
+        <input id="gate-notes" type="text" placeholder="Optional review note / lesson (stored in behavioral memory)..." style="width: 100%; padding: 6px 10px; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #f0f6fc; font-size: 12px;">
+      </div>
+      <div class="cla-warning" id="cla-warning" hidden>
+        <label class="checkbox-label cla-check">
+          <input type="checkbox" id="cla-checkbox">
+          <span><strong>CLA Required:</strong> I confirm I have signed or acknowledge this repository's Contributor License Agreement (CLA) before submission.</span>
+        </label>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <section class="pane logs-pane" aria-label="Live SSE Logs">
+        <header class="pane-header">
+          <h2>Live SSE Stream</h2>
+          <span class="muted" id="event-counter">0 events</span>
+        </header>
+        <div class="log-stream" id="log-stream" role="log" aria-live="polite"></div>
+      </section>
+
+      <section class="pane inspector-pane" aria-label="Blackboard Inspector">
+        <header class="pane-header">
+          <div class="tabs" role="tablist" aria-label="Inspector views">
+            <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-tab="finding">Finding</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-tab="localization">Localization</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-tab="fix">Diff &amp; Fix</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-tab="draft">Verification &amp; Draft</button>
+          </div>
+        </header>
+        <div class="inspector-body" id="inspector-body"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Behavioral Rules Modal -->
+  <dialog id="rules-modal" class="modal" closedby="any" aria-labelledby="rules-modal-title">
+    <div class="modal-header">
+      <h1 id="rules-modal-title">Behavioral Memory &amp; Rules</h1>
+      <button type="button" class="btn btn-ghost" data-close-dialog="rules-modal" aria-label="Close Behavioral Rules">Close</button>
+    </div>
+    <div class="modal-body" id="rules-modal-body">
+      <div class="modal-section">
+        <h2>Global Proof-First Rules</h2>
+        <ul class="rule-list" id="global-rules-list"></ul>
+      </div>
+      <div class="modal-section">
+        <div class="section-row">
+          <h2>Repo-Isolated Memory</h2>
+          <input id="rules-repo-filter" type="text" placeholder="owner/repo" aria-label="Repository filter">
+          <button type="button" class="btn btn-secondary" id="refresh-rules-btn">Load Repo</button>
+        </div>
+        <ul class="rule-list" id="repo-rules-list"></ul>
+        <form id="add-rule-form" class="inline-form">
+          <select id="rule-category" aria-label="Rule category">
+            <option value="convention">convention</option>
+            <option value="pitfall">pitfall</option>
+            <option value="pattern">pattern</option>
+            <option value="false_positive">false_positive</option>
+            <option value="review">review</option>
+          </select>
+          <input id="rule-text" type="text" placeholder="Add durable behavioral rule for this repo..." required>
+          <button type="submit" class="btn btn-primary">Save Rule</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Patch Vault Modal -->
+  <dialog id="vault-modal" class="modal modal-wide" closedby="any" aria-labelledby="vault-modal-title">
+    <div class="modal-header">
+      <h1 id="vault-modal-title">Proposal &amp; Patch Vault (30-item cap)</h1>
+      <button type="button" class="btn btn-ghost" data-close-dialog="vault-modal" aria-label="Close Patch Vault">Close</button>
+    </div>
+    <div class="modal-body vault-layout">
+      <div class="vault-list" id="vault-list"></div>
+      <div class="vault-detail" id="vault-detail">
+        <p class="muted">Select a proposal from the vault to inspect its issue draft, PR draft, and unified diff.</p>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

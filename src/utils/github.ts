@@ -194,6 +194,10 @@ export class GitHubService {
     return Boolean(this.token) && !this.fellBackToUnauthenticated;
   }
 
+  getAuthToken(): string | undefined {
+    return this.fellBackToUnauthenticated ? undefined : this.token;
+  }
+
   private getUnauthenticatedClient(): Octokit {
     if (!this.unauthenticatedClient) {
       this.unauthenticatedClient = this.octokitFactory(undefined);
@@ -217,6 +221,37 @@ export class GitHubService {
       }
       throw error;
     }
+  }
+
+  async getIssue(
+    owner: string,
+    repo: string,
+    issueNumber: number,
+  ): Promise<GitHubIssueSummary> {
+    return this.withAuthFallback(async (client) => {
+      const { data } = await client.rest.issues.get({
+        owner,
+        repo,
+        issue_number: issueNumber,
+      });
+      const labelNames = (data.labels ?? [])
+        .map((label) => (typeof label === 'string' ? label : label.name ?? ''))
+        .filter((name) => name.length > 0);
+      return {
+        number: data.number,
+        title: data.title,
+        body: data.body ?? '',
+        state: data.state,
+        labels: labelNames,
+        url: data.url,
+        htmlUrl: data.html_url,
+        author: data.user?.login ?? 'unknown',
+        createdAt: data.created_at,
+        updatedAt: data.updated_at,
+        comments: data.comments,
+        score: 0,
+      };
+    });
   }
 
   async getRepoMetadata(owner: string, repo: string): Promise<RepoMetadata> {

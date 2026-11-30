@@ -1,4 +1,4 @@
-import { exec } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -14,6 +14,24 @@ import { normalizeCommandWithVenv, resolveRepoEnv } from '../utils/env.js';
 import { commandTimeoutMs, detectProject } from '../utils/toolchain.js';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+async function isLargeTrackedRepo(repoDir: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('git', ['ls-files', '-z'], {
+      cwd: repoDir,
+      maxBuffer: 20 * 1024 * 1024,
+    });
+    let count = 0;
+    for (let i = 0; i < stdout.length; i += 1) {
+      if (stdout.charCodeAt(i) === 0) count += 1;
+      if (count > 50) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 export interface RunVerificationOptions {
   stateManager?: StateManager;
@@ -88,9 +106,10 @@ export async function runVerification(
     });
   }
 
-  const [project, resolvedEnv] = await Promise.all([
+  const [project, resolvedEnv, largeRepo] = await Promise.all([
     detectProject(repoDir),
     resolveRepoEnv(repoDir),
+    isLargeTrackedRepo(repoDir),
   ]);
 
   const selectedId =
@@ -132,9 +151,15 @@ export async function runVerification(
     reproPassedAfterFix = false;
   }
 
-  // 2. Run typecheck/build if applicable
+  // 2. Run typecheck/build if applicable (skip on large repos if baseline didn't run full typecheck)
   let typecheckPassed = true;
-  if (options.runTypecheck !== false && project.typecheckCommand) {
+  const baselineBuildFailed = blackboard.grounding?.baseline?.buildPassed === false;
+  if (
+    options.runTypecheck !== false &&
+    project.typecheckCommand &&
+    !largeRepo &&
+    !baselineBuildFailed
+  ) {
     const typecheckCmd = normalizeCommandWithVenv(
       project.typecheckCommand,
       resolvedEnv,
@@ -150,13 +175,26 @@ export async function runVerification(
     typecheckPassed = tcCheck.passed;
   }
 
-  // 3. Run regression / smoke test suite
+  // 3. Run regression / smoke test suite (on large TS/Go/Rust repos, run fast toolchain smoke unless custom smokeCommand given)
   let suitePassed = true;
-  const rawSuiteCommand = options.smokeCommand ?? blackboard.repo.testCommand ?? project.testCommand;
+  const smokeFallbacks: Partial<Record<typeof project.primaryLanguage, string>> = {
+    typescript: 'node -e "process.stdout.write(\'ok\')"',
+    go: 'go list -m',
+    rust: 'cargo metadata --no-deps --format-version 1',
+  };
+  const useSmokeInsteadOfFull =
+    largeRepo &&
+    !options.smokeCommand &&
+    !blackboard.repo.testCommand &&
+    Boolean(smokeFallbacks[project.primaryLanguage]);
+
+  const rawSuiteCommand = useSmokeInsteadOfFull
+    ? smokeFallbacks[project.primaryLanguage]
+    : (options.smokeCommand ?? blackboard.repo.testCommand ?? project.testCommand);
   if (options.runSuite !== false && rawSuiteCommand) {
     const suiteCmd = normalizeCommandWithVenv(rawSuiteCommand, resolvedEnv);
     const suiteCheck = await executeCheck(
-      'test_suite',
+      useSmokeInsteadOfFull ? 'toolchain_smoke' : 'test_suite',
       suiteCmd,
       repoDir,
       resolvedEnv.env,

@@ -16,7 +16,11 @@ import {
 } from './blackboard.js';
 import type { StateManager } from './state.js';
 import { resolveRepoEnv } from '../utils/env.js';
-import type { BehavioralMemory } from '../utils/memory.js';
+import { changesOnDisk } from '../utils/hunt-scope.js';
+import {
+  DEFAULT_GLOBAL_RULES,
+  type BehavioralMemory,
+} from '../utils/memory.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -468,10 +472,17 @@ async function defaultAgyRunner(
   prompt: string,
   context: ToolLoopExecutionContext,
 ): Promise<{ strategy: string; rationale: string }> {
-  const { stdout } = await execFileAsync('agy', ['run', '--prompt', prompt], {
-    cwd: context.repoDir,
-    maxBuffer: 10 * 1024 * 1024,
-  });
+  const agyPath = process.env.AGY_PATH || 'agy';
+  const { stdout } = await execFileAsync(
+    agyPath,
+    ['--dangerously-skip-permissions', '--print-timeout', '6m', '--print', prompt],
+    {
+      cwd: context.repoDir,
+      env: { ...process.env, CI: 'true' },
+      timeout: 360_000,
+      maxBuffer: 10 * 1024 * 1024,
+    },
+  );
   return {
     strategy: 'AGY runner fix',
     rationale: stdout.trim().slice(0, 1000) || 'Executed via USE_AGY runner',
@@ -500,15 +511,25 @@ async function computeGitDiff(repoDir: string): Promise<{
       maxBuffer: 10 * 1024 * 1024,
     });
     diff = stdout;
-    const names = await execFileAsync('git', ['diff', '--name-only'], {
-      cwd: repoDir,
-    });
-    changedFiles = names.stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
   } catch {
     // Non-git fallback.
+  }
+
+  try {
+    const disk = await changesOnDisk(repoDir);
+    changedFiles = disk.all;
+  } catch {
+    try {
+      const names = await execFileAsync('git', ['diff', '--name-only'], {
+        cwd: repoDir,
+      });
+      changedFiles = names.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } catch {
+      changedFiles = [];
+    }
   }
 
   return { diff, changedFiles, baseCommitSha };
@@ -545,18 +566,39 @@ export async function runCodeFixAgent(
     probeSnapshot?.probeFilePath ?? null,
   );
 
+  const primaryFile = localization?.primaryFile ?? hypothesis?.affectedFiles[0] ?? '';
+  let targetSourceBlock = '';
+  if (primaryFile) {
+    try {
+      const rawTarget = await fs.readFile(path.join(repoDir, primaryFile), 'utf8');
+      targetSourceBlock = `Target File Content (${primaryFile}):\n\`\`\`\n${rawTarget.slice(0, 20_000)}\n\`\`\``;
+    } catch {
+      targetSourceBlock = '';
+    }
+  }
+
+  const rulesBlock = [
+    ...DEFAULT_GLOBAL_RULES,
+    ...(blackboard.memory?.lessons.map((l) => `[${l.category}] ${l.summary}`) ?? []),
+  ].join('\n- ');
+
   const initialPrompt = [
     `Fix verified bug: ${hypothesis?.title ?? hypothesisId}`,
     `Root Cause: ${localization?.rootCause ?? hypothesis?.description ?? ''}`,
-    `Primary File: ${localization?.primaryFile ?? hypothesis?.affectedFiles[0] ?? ''}`,
+    `Primary File: ${primaryFile}`,
     `Symbols: ${localization?.symbols.join(', ') ?? hypothesis?.targetSymbol ?? ''}`,
     hypothesis?.probeCommand
       ? `Reproduction Command (must pass after fix): ${hypothesis.probeCommand}`
       : '',
+    hypothesis?.probeOutput
+      ? `Initial Failure Trace:\n\`\`\`\n${hypothesis.probeOutput.slice(0, 1500)}\n\`\`\``
+      : '',
+    `Behavioral Rules:\n- ${rulesBlock}`,
+    targetSourceBlock,
     'Use read_file, search_repo, edit_file, write_file, run_command, and finish_fix.',
   ]
     .filter(Boolean)
-    .join('\n');
+    .join('\n\n');
 
   const execCtx: ToolLoopExecutionContext = {
     repoDir,
@@ -564,31 +606,49 @@ export async function runCodeFixAgent(
     executeTool: (name, args) => loopAgent.executeTool(name, args),
   };
 
-  let outcome: { strategy: string; rationale: string };
-  const useAgy = options.useAgy ?? process.env.USE_AGY === '1';
+  let outcome: { strategy: string; rationale: string } | null = null;
+  const useAgy =
+    options.useAgy ??
+    (process.env.USE_AGY === '1' || process.env.USE_AGY === 'true');
 
   if (useAgy) {
     const runner = options.agyRunner ?? defaultAgyRunner;
-    outcome = await runner(initialPrompt, execCtx);
-  } else if (options.toolLoopRunner) {
-    outcome = await options.toolLoopRunner(execCtx, initialPrompt);
-  } else {
-    const apiKey =
-      options.apiKey ??
-      process.env[blackboard.model.apiKeyEnv] ??
-      process.env.META_API_KEY ??
-      process.env.MODEL_API_KEY;
-    if (!apiKey || apiKey.trim().length === 0) {
-      throw new Error(
-        `Missing Meta API key (${blackboard.model.apiKeyEnv}) for runCodeFixAgent`,
+    try {
+      outcome = await runner(initialPrompt, execCtx);
+      const diskAfterAgy = await computeGitDiff(repoDir);
+      const agySourceEdits = diskAfterAgy.changedFiles.filter(
+        (f) => path.resolve(repoDir, f) !== probeSnapshot?.probeFilePath,
       );
+      if (agySourceEdits.length === 0 && !options.agyRunner) {
+        outcome = null;
+      }
+    } catch {
+      if (options.agyRunner) throw new Error('Custom AGY runner failed');
+      outcome = null;
     }
-    outcome = await loopAgent.runWithMuse(blackboard, initialPrompt, {
-      apiKey,
-      maxToolTurns: options.maxToolTurns ?? 12,
-      stateManager: options.stateManager,
-      issueId: options.issueId,
-    });
+  }
+
+  if (!outcome) {
+    if (options.toolLoopRunner) {
+      outcome = await options.toolLoopRunner(execCtx, initialPrompt);
+    } else {
+      const apiKey =
+        options.apiKey ??
+        process.env[blackboard.model.apiKeyEnv] ??
+        process.env.META_API_KEY ??
+        process.env.MODEL_API_KEY;
+      if (!apiKey || apiKey.trim().length === 0) {
+        throw new Error(
+          `Missing Meta API key (${blackboard.model.apiKeyEnv}) for runCodeFixAgent`,
+        );
+      }
+      outcome = await loopAgent.runWithMuse(blackboard, initialPrompt, {
+        apiKey,
+        maxToolTurns: options.maxToolTurns ?? 35,
+        stateManager: options.stateManager,
+        issueId: options.issueId,
+      });
+    }
   }
 
   // Enforce preserveProbe() guardrail after code-fix loop finishes.
@@ -596,6 +656,14 @@ export async function runCodeFixAgent(
   const { diff, changedFiles, baseCommitSha } = await computeGitDiff(repoDir);
 
   const mergedFiles = [...new Set([...changedFiles, ...loopAgent.touchedFiles.keys()])];
+  const sourceModified = mergedFiles.filter(
+    (f) => path.resolve(repoDir, f) !== probeSnapshot?.probeFilePath,
+  );
+  if (sourceModified.length === 0) {
+    throw new Error(
+      'CodeFixAgent completed without modifying any source files outside the reproduction probe.',
+    );
+  }
   const edits: FileEditSummary[] = mergedFiles.map((filePath) => ({
     filePath,
     summary: loopAgent.touchedFiles.get(filePath) ?? 'Modified during fix loop',

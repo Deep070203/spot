@@ -313,14 +313,16 @@ export function createTaskBlackboard(
   options: CreateTaskBlackboardOptions = {},
 ): TaskBlackboard {
   const now = new Date().toISOString();
+  const envBaseURL = process.env.META_BASE_URL?.trim();
+  const envModel = process.env.META_MODEL?.trim();
   return {
     taskId: options.taskId ?? randomUUID(),
     createdAt: now,
     updatedAt: now,
     model: {
       provider: 'meta',
-      baseURL: options.model?.baseURL ?? DEFAULT_META_BASE_URL,
-      model: options.model?.model ?? DEFAULT_META_MODEL,
+      baseURL: options.model?.baseURL ?? (envBaseURL || DEFAULT_META_BASE_URL),
+      model: options.model?.model ?? (envModel || DEFAULT_META_MODEL),
       apiKeyEnv: options.model?.apiKeyEnv ?? 'META_API_KEY',
       temperature: options.model?.temperature,
       maxTokens: options.model?.maxTokens,

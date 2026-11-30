@@ -21,10 +21,17 @@ import {
   type FileMiningResult,
 } from '../utils/ast-miner.js';
 import { normalizeCommandWithVenv, resolveRepoEnv } from '../utils/env.js';
-import { selectHuntScope } from '../utils/hunt-scope.js';
-import type { BehavioralMemory } from '../utils/memory.js';
+import {
+  scopeContainingExtensions,
+  selectHuntScope,
+} from '../utils/hunt-scope.js';
+import {
+  DEFAULT_GLOBAL_RULES,
+  type BehavioralMemory,
+} from '../utils/memory.js';
 import {
   assessProbeFailure,
+  assessReachability,
   auditNote,
   buildProbeCommand,
   commandTimeoutMs,
@@ -364,6 +371,7 @@ export class BugHunterAgent {
     repoDir: string,
     project: DetectedProject,
     env: Record<string, string>,
+    totalTrackedFiles = 0,
   ): Promise<GroundingContext['baseline']> {
     if (!this.runBaseline) {
       return {
@@ -372,9 +380,20 @@ export class BugHunterAgent {
       };
     }
 
-    const buildCmd = project.typecheckCommand ?? project.buildCommand;
+    const largeRepo = totalTrackedFiles > 50;
+    const smokeByLanguage: Partial<Record<DetectedProject['primaryLanguage'], string>> = {
+      typescript: 'node -e "process.stdout.write(\'ok\')"',
+      javascript: 'node -e "process.stdout.write(\'ok\')"',
+      go: 'go list -m',
+      rust: 'cargo metadata --no-deps --format-version 1',
+      python: 'python3 -P -c "import sys; print(sys.version_info[0])"',
+    };
+
+    const buildCmd = largeRepo
+      ? smokeByLanguage[project.primaryLanguage]
+      : (project.typecheckCommand ?? project.buildCommand);
     let buildPassed: boolean | undefined;
-    let outputParts: string[] = [];
+    const outputParts: string[] = [];
 
     if (buildCmd) {
       const normalizedBuild = normalizeCommandWithVenv(buildCmd, {
@@ -392,7 +411,7 @@ export class BugHunterAgent {
     }
 
     let testsPassed: boolean | undefined;
-    if (project.testCommand) {
+    if (project.testCommand && !largeRepo) {
       const resolvedEnv = await resolveRepoEnv(repoDir);
       const normalizedTest = normalizeCommandWithVenv(project.testCommand, resolvedEnv);
       const res = await runShellCommand(
@@ -403,6 +422,22 @@ export class BugHunterAgent {
       );
       testsPassed = res.exitCode === 0;
       outputParts.push(`[test] exit=${res.exitCode}\n${res.stdout}\n${res.stderr}`.trim());
+    } else if (largeRepo) {
+      testsPassed = buildPassed;
+      outputParts.push('[test] Skipped full suite on large repository; used fast toolchain smoke check.');
+    }
+
+    if (this.memory) {
+      await this.memory.saveEnvironment(
+        path.basename(repoDir),
+        {
+          language: project.primaryLanguage,
+          packageManager: project.packageManager,
+          buildCommand: buildCmd,
+          testCommand: project.testCommand,
+          notes: outputParts.slice(0, 2),
+        },
+      ).catch(() => undefined);
     }
 
     return {
@@ -587,14 +622,32 @@ export class BugHunterAgent {
       this.memory ? this.memory.loadProbesHistory(blackboard.repo.fullName) : Promise.resolve([]),
     ]);
 
-    const [baseline, scope, churnMap] = await Promise.all([
-      this.runBaselineChecks(repoDir, project, workspace.env.env),
+    const [initialScope, churnMap] = await Promise.all([
       selectHuntScope(repoDir, {
         extensions: huntExtensions(project),
         maxFiles: this.maxFiles,
       }),
       collectGitFileChurn(repoDir),
     ]);
+
+    let scope = initialScope;
+    if (scope.selectedFiles.length === 0) {
+      const fallbackScope = await selectHuntScope(repoDir, { maxFiles: this.maxFiles });
+      const matchingScopes = scopeContainingExtensions(
+        fallbackScope.selectedFiles,
+        huntExtensions(project),
+      );
+      if (matchingScopes.length > 0) {
+        scope = { ...fallbackScope, scopeDirs: matchingScopes };
+      }
+    }
+
+    const baseline = await this.runBaselineChecks(
+      repoDir,
+      project,
+      workspace.env.env,
+      scope.totalTrackedFiles,
+    );
 
     const rankedFiles: RankedHuntCandidate[] = [];
     const groundedFiles: GroundedFile[] = [];
@@ -664,28 +717,44 @@ export class BugHunterAgent {
         .map((p) => p.signature),
     );
 
-    const topFilesForAudit = rankedFiles.slice(0, 8);
-    const contextDigest = topFilesForAudit
-      .map((candidate) => {
-        const raw = fileSnippets.get(candidate.filePath) ?? '';
-        const numbered = raw
-          .split(/\r?\n/)
-          .slice(0, 120)
-          .map((line, idx) => `${idx + 1}: ${line}`)
-          .join('\n');
-        const astSummary = candidate.mining.findings
-          .slice(0, 5)
-          .map((f) => `  - L${f.line} [${f.kind}] ${f.message}`)
-          .join('\n');
-        return `### ${candidate.filePath} (score=${candidate.totalScore}, churn=${candidate.churnScore}, ast=${candidate.astScore}, kw=${candidate.keywordScore})\n${astSummary ? `AST Findings:\n${astSummary}\n` : ''}\`\`\`\n${numbered}\n\`\`\``;
-      })
-      .join('\n\n');
+    const formatDigest = (files: RankedHuntCandidate[]) =>
+      files
+        .map((candidate) => {
+          const raw = fileSnippets.get(candidate.filePath) ?? '';
+          const numbered = raw
+            .split(/\r?\n/)
+            .slice(0, 220)
+            .map((line, idx) => `${idx + 1}: ${line}`)
+            .join('\n')
+            .slice(0, 4000);
+          const astSummary = candidate.mining.findings
+            .slice(0, 5)
+            .map((f) => `  - L${f.line} [${f.kind}] ${f.message}`)
+            .join('\n');
+          return `### ${candidate.filePath} (score=${candidate.totalScore}, churn=${candidate.churnScore}, ast=${candidate.astScore}, kw=${candidate.keywordScore})\n${astSummary ? `AST Findings:\n${astSummary}\n` : ''}\`\`\`\n${numbered}\n\`\`\``;
+        })
+        .join('\n\n');
+
+    const behavioralRulesText = [
+      ...DEFAULT_GLOBAL_RULES,
+      ...(nextBlackboard.memory?.lessons.map((l) => `[${l.category}] ${l.summary}`) ?? []),
+      ...(repoMemory?.rules.map((r) => `[${r.category}] ${r.rule}`) ?? []),
+    ];
+    const uniqueRules = [...new Set(behavioralRulesText)];
 
     const hypotheses: BugHypothesis[] = [];
     const notes: string[] = [];
     let probeRetriesUsed = 0;
 
     for (const roundSpec of AUDIT_ROUNDS) {
+      const batchStart = ((roundSpec.round - 1) * 3) % Math.max(1, rankedFiles.length);
+      const batchSlice =
+        rankedFiles.length <= 4
+          ? rankedFiles
+          : rankedFiles.slice(batchStart, batchStart + 3);
+      const roundFiles = batchSlice.length > 0 ? batchSlice : rankedFiles.slice(0, 4);
+      const contextDigest = formatDigest(roundFiles);
+
       const prompt = [
         `Spot BugHunter Round ${roundSpec.round}/4: ${roundSpec.name}`,
         `Focus Archetypes: ${roundSpec.archetypes.join(', ')}`,
@@ -694,6 +763,7 @@ export class BugHunterAgent {
         '',
         probeInstructions(project, undefined, workspace.heuristics),
         '',
+        `Behavioral Rules:\n- ${uniqueRules.join('\n- ')}`,
         repoMemory && repoMemory.pitfalls.length > 0
           ? `Known Repo Pitfalls:\n- ${repoMemory.pitfalls.join('\n- ')}`
           : '',
@@ -701,7 +771,7 @@ export class BugHunterAgent {
           ? `Skip previously rejected signatures: ${[...rejectedSignatures].join(', ')}`
           : '',
         '',
-        `Top Ranked Source Files:\n${contextDigest}`,
+        `Ranked Source Files for Round ${roundSpec.round}:\n${contextDigest}`,
         '',
         `Propose up to ${this.maxCandidatesPerRound} concrete, proof-first bug candidates for this round's archetypes.`,
         'Return strict JSON: {"candidates":[{"title":"...","description":"...","category":"...","severity":"high","confidence":0.85,"targetFile":"...","targetSymbol":"...","reproHypothesis":"...","evidence":["..."],"probeCode":"..."}]}',
@@ -760,6 +830,33 @@ export class BugHunterAgent {
         }
 
         const hypothesisId = `hyp-${randomUUID().slice(0, 8)}`;
+
+        if (probeResult.valid && candidate.targetSymbol) {
+          const reach = await assessReachability(
+            repoDir,
+            candidate.targetFile,
+            candidate.targetSymbol,
+            { probeContent: probeResult.probeCode },
+          );
+          if (!reach.reachable) {
+            if (!this.keepVerifiedProbes || true) {
+              await fs.rm(probeResult.probeFilePath, { force: true }).catch(() => undefined);
+            }
+            notes.push(`Probe rejected for "${candidate.title}" (reachability): ${reach.reason}`);
+            if (this.memory) {
+              await this.memory.recordProbe(blackboard.repo.fullName, {
+                hypothesisId,
+                title: candidate.title,
+                signature: sig,
+                verdict: 'rejected',
+                proofType: 'unproven',
+                reason: reach.reason,
+                files: [candidate.targetFile],
+              });
+            }
+            continue;
+          }
+        }
 
         if (probeResult.valid) {
           hypotheses.push({

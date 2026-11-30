@@ -6,14 +6,14 @@
   "engines": {
     "node": ">=22.0.0"
   },
-  "main": "dist/index.js",
+  "main": "dist/src/orchestrator/engine.js",
   "bin": {
-    "spot": "dist/cli/index.js"
+    "spot": "dist/bin/pipeline.js"
   },
   "scripts": {
     "build": "tsc",
-    "start": "node dist/cli/index.js",
-    "ui": "node dist/server/index.js",
+    "start": "node dist/bin/pipeline.js",
+    "ui": "node dist/src/server/index.js",
     "test": "tsx --test tests/**/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
