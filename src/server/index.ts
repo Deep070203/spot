@@ -63,6 +63,7 @@ const RunRequestSchema = z.object({
   publish: z.boolean().optional().default(false),
   dryRun: z.boolean().optional(),
   autoApprove: z.boolean().optional().default(false),
+  stopOnFirstConfirmed: z.boolean().optional(),
   smokeCommand: z.string().optional(),
 });
 
@@ -315,6 +316,7 @@ export function createControlCenterApp(options: ControlCenterOptions = {}) {
         publish: runInput.publish,
         dryRun: runInput.dryRun ?? !runInput.publish,
         autoApprove: runInput.autoApprove,
+        stopOnFirstConfirmed: runInput.stopOnFirstConfirmed,
         smokeCommand: runInput.smokeCommand,
       })
       .then((result) => {

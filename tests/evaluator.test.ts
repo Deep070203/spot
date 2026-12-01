@@ -116,6 +116,7 @@ describe('Phase 5: BugHunterAgent & BugEvaluatorAgent', () => {
       memory,
       stateManager,
       issueId: issue.id,
+      stopOnFirstConfirmed: false,
       completionFn: async (prompt, meta) => {
         if (prompt.includes('Recent Commit Context:') && prompt.includes('init sample repo')) {
           sawRecentCommitInPrompt = true;
@@ -186,6 +187,56 @@ assert.equal(resolvePort({ port: 0 }), 0);
     );
     assert.ok(result.hunter.hypotheses[0]?.probeCommand);
     assert.equal(stateManager.get(issue.id)?.stage, 'hunting');
+  });
+
+  it('stops early after confirming the first reproducible bug by default', async () => {
+    const repoDir = await createSampleBuggyRepo();
+    const memoryDir = await makeTempDir('spot-eval-early-');
+    const memory = new BehavioralMemory({ baseDir: memoryDir });
+    const roundsSeen: number[] = [];
+
+    const hunter = new BugHunterAgent({
+      memory,
+      completionFn: async (_prompt, meta) => {
+        if (meta.phase === 'audit_round' && meta.round) {
+          roundsSeen.push(meta.round);
+          return JSON.stringify({
+            candidates: [
+              {
+                title: 'resolvePort clamps port 0 to 3000',
+                description: 'opts.port || 3000 discards valid port 0.',
+                category: 'ZERO_STATE_CLAMP',
+                severity: 'high',
+                confidence: 0.9,
+                targetFile: 'src/config.mjs',
+                targetSymbol: 'resolvePort',
+                reproHypothesis: 'Calling resolvePort({ port: 0 }) returns 3000 instead of 0.',
+                evidence: ['src/config.mjs:3'],
+                probeCode: `import assert from 'node:assert/strict';
+import { resolvePort } from '../src/config.mjs';
+assert.equal(resolvePort({ port: 0 }), 0);
+`,
+              },
+            ],
+          });
+        }
+        return JSON.stringify({ candidates: [] });
+      },
+    });
+
+    const bb = createTaskBlackboard({
+      owner: 'acme',
+      name: 'sample-buggy',
+      fullName: 'acme/sample-buggy',
+      url: 'https://github.com/acme/sample-buggy',
+      defaultBranch: 'main',
+      localPath: repoDir,
+    });
+
+    const result = await hunter.run(bb);
+    assert.deepEqual(roundsSeen, [1]);
+    assert.equal(result.roundsExecuted, 1);
+    assert.equal(result.hunter.hypotheses.length, 1);
   });
 
   it('dynamically re-executes probe, verifies git grep upstream callers, and accepts confidence >= 0.7', async () => {

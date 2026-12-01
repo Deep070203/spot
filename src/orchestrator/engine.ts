@@ -59,6 +59,7 @@ export interface PipelineRunRequest {
   dryRun?: boolean;
   autoApprove?: boolean;
   claAcknowledged?: boolean;
+  stopOnFirstConfirmed?: boolean;
   branchName?: string;
   scopeDir?: string;
   workspaceRoot?: string;
@@ -332,6 +333,9 @@ export class PipelineEngine {
         // Mode 2: Hunt -> Evaluate -> Finding Gate
         const hunter = new BugHunterAgent({
           ...this.deps.hunterOptions,
+          stopOnFirstConfirmed:
+            request.stopOnFirstConfirmed ??
+            this.deps.hunterOptions?.stopOnFirstConfirmed,
           memory: this.memory,
           stateManager: this.stateManager,
           issueId,

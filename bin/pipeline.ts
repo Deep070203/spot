@@ -9,6 +9,7 @@ export interface ParsedCliArgs {
   publish: boolean;
   smokeCommand?: string;
   autoApprove: boolean;
+  allRounds: boolean;
   help: boolean;
 }
 
@@ -25,6 +26,7 @@ export function formatCliHelp(): string {
     '  -p, --publish           Publish Issue + PR to GitHub (default is dry-run)',
     '  -s, --smoke <command>   Custom smoke/regression test command',
     '  -y, --yes               Auto-approve non-CLA human gates',
+    '      --all-rounds        Run all 4 audit rounds instead of stopping on first confirmed bug',
     '  -h, --help              Show this help message',
   ].join('\n');
 }
@@ -38,6 +40,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       publish: { type: 'boolean', short: 'p', default: false },
       smoke: { type: 'string', short: 's' },
       yes: { type: 'boolean', short: 'y', default: false },
+      'all-rounds': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
     strict: true,
@@ -55,6 +58,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     publish: Boolean(values.publish),
     smokeCommand: values.smoke,
     autoApprove: Boolean(values.yes),
+    allRounds: Boolean(values['all-rounds']),
     help: Boolean(values.help),
   };
 }
@@ -78,6 +82,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     publish: parsed.publish,
     dryRun: !parsed.publish,
     autoApprove: parsed.autoApprove,
+    stopOnFirstConfirmed: !parsed.allRounds,
     smokeCommand: parsed.smokeCommand,
   });
 

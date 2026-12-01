@@ -8,6 +8,10 @@ import { promisify } from 'node:util';
 import { parseCliArgs, formatCliHelp } from '../bin/pipeline.js';
 import { createTaskBlackboard } from '../src/orchestrator/blackboard.js';
 import {
+  buildMuseExecArgs,
+  runCodeFixAgent,
+} from '../src/orchestrator/codefix.js';
+import {
   awaitFindingApproval,
   awaitHumanGates,
   draftIssueForHuntedBug,
@@ -312,6 +316,39 @@ assert.equal(resolvePort({ port: 0 }), 0);
             reproductionSteps: ['Call resolvePort({ port: 0 })'],
           }),
       },
+      localizationOptions: {
+        completionFn: async () =>
+          JSON.stringify({
+            rootCause: 'opts.port || 3000 coerces 0 to 3000',
+            primaryFile: 'src/config.mjs',
+            symbols: ['resolvePort'],
+            locations: [
+              {
+                file: 'src/config.mjs',
+                startLine: 1,
+                endLine: 3,
+                symbol: 'resolvePort',
+                role: 'root_cause',
+              },
+            ],
+            callChain: ['src/index.mjs:3', 'src/config.mjs#resolvePort'],
+            relatedTests: ['tests/smoke.test.mjs'],
+          }),
+      },
+      draftingOptions: {
+        completionFn: async (prompt) =>
+          prompt.includes('Draft a GitHub issue')
+            ? JSON.stringify({
+                title: '[Bug]: resolvePort coerces 0 to 3000',
+                body: '## Summary\n`opts.port || 3000` discards ephemeral port 0.',
+                labels: ['bug'],
+              })
+            : JSON.stringify({
+                title: 'fix: preserve port 0 in resolvePort',
+                body: '## Summary\nUse nullish coalescing so port 0 is preserved.',
+                commitMessage: 'fix: preserve port 0 in resolvePort',
+              }),
+      },
       codefixOptions: {
         toolLoopRunner: async (ctx) => {
           await ctx.executeTool('edit_file', {
@@ -391,5 +428,75 @@ assert.equal(resolvePort({ port: 0 }), 0);
     });
     assert.equal(drySubmit.dryRun, true);
     assert.equal(drySubmit.signedOff, true);
+  });
+
+  it('builds Meta Muse Code CLI args for muse-ember-1.0 and supports useMuse/museRunner in CodeFixAgent', async () => {
+    const args = buildMuseExecArgs('muse-ember-1.0', '/tmp/prompt.txt', {
+      reasoningEffort: 'high',
+      maxSteps: 20,
+    });
+    assert.deepEqual(args, [
+      'exec',
+      '--model',
+      'muse-ember-1.0',
+      '--trust-workspace',
+      '--disable-approval',
+      '--prompt-file',
+      '/tmp/prompt.txt',
+      '--reasoning-effort',
+      'high',
+      '--max-model-steps',
+      '20',
+    ]);
+
+    const repoDir = await createSampleRepo();
+    const bb = createTaskBlackboard({
+      owner: 'acme',
+      name: 'gate-demo',
+      fullName: 'acme/gate-demo',
+      url: 'https://github.com/acme/gate-demo',
+      defaultBranch: 'main',
+      localPath: repoDir,
+    });
+    bb.hunter = {
+      scanScope: ['src'],
+      hypotheses: [
+        {
+          id: 'hyp-muse',
+          title: 'resolvePort coerces 0',
+          description: 'opts.port || 3000 coerces 0',
+          category: 'ZERO_STATE_CLAMP',
+          severity: 'high',
+          confidence: 0.9,
+          affectedFiles: ['src/config.mjs'],
+          targetSymbol: 'resolvePort',
+          reproHypothesis: 'Call resolvePort({ port: 0 })',
+          evidence: [],
+        },
+      ],
+      notes: [],
+      completedAt: new Date().toISOString(),
+    };
+
+    let sawMuseModel = false;
+    const fixRes = await runCodeFixAgent(bb, {
+      useMuse: true,
+      museRunner: async (_prompt, ctx) => {
+        sawMuseModel = ctx.blackboard.model.model === 'muse-ember-1.0';
+        await ctx.executeTool('edit_file', {
+          path: 'src/config.mjs',
+          target: 'return opts.port || 3000;',
+          replacement: 'return opts.port ?? 3000;',
+        });
+        return {
+          strategy: 'Muse Code CLI (muse-ember-1.0) fix',
+          rationale: 'Preserved port 0 using ??',
+        };
+      },
+    });
+
+    assert.equal(sawMuseModel, true);
+    assert.match(fixRes.fix.strategy, /Muse Code CLI/);
+    assert.match(fixRes.fix.diff, /\?\? 3000/);
   });
 });

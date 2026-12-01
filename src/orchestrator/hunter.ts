@@ -188,6 +188,8 @@ export interface BugHunterAgentOptions {
   apiKey?: string;
   maxFiles?: number;
   maxCandidatesPerRound?: number;
+  stopOnFirstConfirmed?: boolean;
+  maxConfirmedHypotheses?: number;
   runBaseline?: boolean;
   keepVerifiedProbes?: boolean;
   onLog?: (message: string, level?: 'info' | 'warn' | 'error' | 'success') => void;
@@ -410,6 +412,8 @@ export class BugHunterAgent {
   private readonly apiKey?: string;
   private readonly maxFiles: number;
   private readonly maxCandidatesPerRound: number;
+  private readonly stopOnFirstConfirmed: boolean;
+  private readonly maxConfirmedHypotheses: number;
   private readonly runBaseline: boolean;
   private readonly keepVerifiedProbes: boolean;
   private readonly onLog?: BugHunterAgentOptions['onLog'];
@@ -422,6 +426,9 @@ export class BugHunterAgent {
     this.apiKey = options.apiKey;
     this.maxFiles = options.maxFiles ?? 80;
     this.maxCandidatesPerRound = options.maxCandidatesPerRound ?? 3;
+    this.stopOnFirstConfirmed = options.stopOnFirstConfirmed ?? true;
+    this.maxConfirmedHypotheses =
+      options.maxConfirmedHypotheses ?? (this.stopOnFirstConfirmed ? 1 : Number.POSITIVE_INFINITY);
     this.runBaseline = options.runBaseline ?? true;
     this.keepVerifiedProbes = options.keepVerifiedProbes ?? true;
     this.onLog = options.onLog;
@@ -882,6 +889,7 @@ export class BugHunterAgent {
     const hypotheses: BugHypothesis[] = [];
     const notes: string[] = [];
     let probeRetriesUsed = 0;
+    let roundsExecuted = 0;
 
     this.log(
       `Ranked ${rankedFiles.length} candidate files. Top targets: ${rankedFiles.slice(0, 5).map((f) => f.filePath).join(', ') || 'none'}`,
@@ -896,6 +904,10 @@ export class BugHunterAgent {
         : 'No recent commits found.';
 
     for (const roundSpec of AUDIT_ROUNDS) {
+      if (this.stopOnFirstConfirmed && hypotheses.length >= this.maxConfirmedHypotheses) {
+        break;
+      }
+      roundsExecuted += 1;
       const batchStart = ((roundSpec.round - 1) * 3) % Math.max(1, rankedFiles.length);
       const batchSlice =
         rankedFiles.length <= 4
@@ -1036,6 +1048,12 @@ export class BugHunterAgent {
             probeContent: probeResult.probeCode,
             probeOutput: probeResult.probeOutput,
           });
+          if (this.stopOnFirstConfirmed && hypotheses.length >= this.maxConfirmedHypotheses) {
+            this.log(
+              `Stopping hunt early after Round ${roundSpec.round}/${AUDIT_ROUNDS.length} (${hypotheses.length} confirmed bug hypothesis).`,
+            );
+            break;
+          }
         } else {
           this.log(
             `Probe rejected for "${candidate.title}": [${probeResult.assessment.category}] ${probeResult.assessment.reason}`,
@@ -1073,7 +1091,7 @@ export class BugHunterAgent {
       grounding,
       hunter,
       rankedFiles,
-      roundsExecuted: AUDIT_ROUNDS.length,
+      roundsExecuted,
       probeRetriesUsed,
     };
   }

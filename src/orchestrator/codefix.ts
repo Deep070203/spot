@@ -1,6 +1,7 @@
 import { exec, execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import OpenAI from 'openai';
@@ -81,10 +82,12 @@ export interface ToolLoopExecutionContext {
   executeTool: (name: CodeFixToolName, rawArgs: unknown) => Promise<string>;
 }
 
-export type AgyRunnerFn = (
+export type MuseRunnerFn = (
   prompt: string,
   context: ToolLoopExecutionContext,
 ) => Promise<{ strategy: string; rationale: string; summary?: string }>;
+
+export type AgyRunnerFn = MuseRunnerFn;
 
 export type ToolLoopAgentRunner = (
   context: ToolLoopExecutionContext,
@@ -95,6 +98,10 @@ export interface RunCodeFixOptions {
   branchName?: string;
   maxIterations?: number;
   maxToolTurns?: number;
+  useMuse?: boolean;
+  museRunner?: MuseRunnerFn;
+  museReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  museMaxSteps?: number;
   useAgy?: boolean;
   agyRunner?: AgyRunnerFn;
   toolLoopRunner?: ToolLoopAgentRunner;
@@ -476,6 +483,76 @@ export class ToolLoopAgent {
   }
 }
 
+export interface MuseExecArgsOptions {
+  reasoningEffort?: string;
+  maxSteps?: number;
+}
+
+export function buildMuseExecArgs(
+  model: string,
+  promptFile: string,
+  options: MuseExecArgsOptions = {},
+): string[] {
+  const args = [
+    'exec',
+    '--model',
+    model,
+    '--trust-workspace',
+    '--disable-approval',
+    '--prompt-file',
+    promptFile,
+  ];
+  if (options.reasoningEffort) {
+    args.push('--reasoning-effort', options.reasoningEffort);
+  }
+  if (options.maxSteps && options.maxSteps > 0) {
+    args.push('--max-model-steps', String(options.maxSteps));
+  }
+  return args;
+}
+
+export async function defaultMuseRunner(
+  prompt: string,
+  context: ToolLoopExecutionContext,
+  options: MuseExecArgsOptions = {},
+): Promise<{ strategy: string; rationale: string }> {
+  const musePath = process.env.MUSE_PATH || 'muse';
+  const model =
+    context.blackboard.model.model ||
+    process.env.META_MODEL ||
+    DEFAULT_META_MODEL;
+  const apiKey =
+    process.env[context.blackboard.model.apiKeyEnv] ??
+    process.env.META_API_KEY ??
+    process.env.MODEL_API_KEY;
+
+  const promptFile = path.join(
+    os.tmpdir(),
+    `spot-muse-prompt-${randomUUID()}.txt`,
+  );
+  await fs.writeFile(promptFile, prompt, 'utf8');
+
+  try {
+    const args = buildMuseExecArgs(model, promptFile, options);
+    const { stdout } = await execFileAsync(musePath, args, {
+      cwd: context.repoDir,
+      env: {
+        ...process.env,
+        ...(apiKey ? { META_API_KEY: apiKey } : {}),
+        CI: 'true',
+      },
+      timeout: 360_000,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    return {
+      strategy: `Muse Code CLI (${model}) fix`,
+      rationale: stdout.trim().slice(0, 1000) || `Executed via ${musePath} exec`,
+    };
+  } finally {
+    await fs.rm(promptFile, { force: true }).catch(() => undefined);
+  }
+}
+
 async function defaultAgyRunner(
   prompt: string,
   context: ToolLoopExecutionContext,
@@ -617,11 +694,50 @@ export async function runCodeFixAgent(
   };
 
   let outcome: { strategy: string; rationale: string } | null = null;
+  const useMuse =
+    options.useMuse ??
+    (process.env.USE_MUSE === '1' || process.env.USE_MUSE === 'true');
   const useAgy =
     options.useAgy ??
     (process.env.USE_AGY === '1' || process.env.USE_AGY === 'true');
 
-  if (useAgy) {
+  if (useMuse) {
+    const runner: MuseRunnerFn =
+      options.museRunner ??
+      ((p, ctx) =>
+        defaultMuseRunner(p, ctx, {
+          reasoningEffort: options.museReasoningEffort,
+          maxSteps: options.museMaxSteps,
+        }));
+    options.onLog?.(
+      `[CodeFix] Invoking Meta Muse Code CLI (${blackboard.model.model || DEFAULT_META_MODEL})...`,
+    );
+    try {
+      outcome = await runner(initialPrompt, execCtx);
+      const diskAfterMuse = await computeGitDiff(repoDir);
+      const museSourceEdits = diskAfterMuse.changedFiles.filter(
+        (f) => path.resolve(repoDir, f) !== probeSnapshot?.probeFilePath,
+      );
+      if (museSourceEdits.length === 0 && !options.museRunner) {
+        options.onLog?.(
+          '[CodeFix] Muse Code CLI produced no source edits; falling back to ToolLoopAgent.',
+          'warn',
+        );
+        outcome = null;
+      }
+    } catch (err) {
+      if (options.museRunner) {
+        throw new Error(
+          `Custom Muse runner failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      options.onLog?.(
+        `[CodeFix] Muse Code CLI failed (${err instanceof Error ? err.message : String(err)}); falling back to ToolLoopAgent.`,
+        'warn',
+      );
+      outcome = null;
+    }
+  } else if (useAgy) {
     const runner = options.agyRunner ?? defaultAgyRunner;
     try {
       outcome = await runner(initialPrompt, execCtx);
