@@ -11,6 +11,8 @@ import {
   commandTimeoutMs,
   detectProject,
   detectSourceHeuristics,
+  extractGoProbeTestName,
+  extractSymbolIdentifier,
   goProbeFile,
   huntExtensions,
   isEnvironmentalProbeFailure,
@@ -157,6 +159,28 @@ describe('Phase 4: Multi-language project detection and probe command building',
       cmd.command,
       'cargo test -p acme-core --test parse_zero -- --nocapture',
     );
+  });
+
+  it('prefers dominant source language over a root tooling package.json', async () => {
+    const pyMonorepo = await makeTempDir('spot-py-rootpkg-');
+    await fs.mkdir(path.join(pyMonorepo, 'src', 'pkg', 'src', 'pkg'), { recursive: true });
+    await fs.writeFile(path.join(pyMonorepo, 'package.json'), '{"name":"tooling","private":true}');
+    await fs.writeFile(path.join(pyMonorepo, 'pyproject.toml'), '[project]\nname = "demo"\n');
+    await fs.writeFile(path.join(pyMonorepo, 'src', 'pkg', 'src', 'pkg', 'a.py'), 'def f(): return 1\n');
+    await fs.writeFile(path.join(pyMonorepo, 'src', 'pkg', 'src', 'pkg', 'b.py'), 'def g(): return 2\n');
+
+    const pyProj = await detectProject(pyMonorepo);
+    assert.equal(pyProj.primaryLanguage, 'python');
+
+    const goMonorepo = await makeTempDir('spot-go-rootpkg-');
+    await fs.mkdir(path.join(goMonorepo, 'cli', 'app'), { recursive: true });
+    await fs.writeFile(path.join(goMonorepo, 'package.json'), '{"name":"workspace","private":true}');
+    await fs.writeFile(path.join(goMonorepo, 'cli', 'app', 'go.mod'), 'module example.com/app\ngo 1.23\n');
+    await fs.writeFile(path.join(goMonorepo, 'cli', 'app', 'main.go'), 'package main\nfunc main() {}\n');
+    await fs.writeFile(path.join(goMonorepo, 'cli', 'app', 'util.go'), 'package main\nfunc helper() {}\n');
+
+    const goProj = await detectProject(goMonorepo);
+    assert.equal(goProj.primaryLanguage, 'go');
   });
 });
 
@@ -340,5 +364,55 @@ describe('Phase 4: Anti-False-Positive Filter & Static Reachability', () => {
     );
     assert.match(nestedCmd.command, /-C "cli\/beacon"/);
     assert.match(nestedCmd.command, /\.\/internal\/learning/);
+  });
+
+  it('accepts same-package Go probes and monorepo Python package imports without false mock_standin rejections', () => {
+    const goSamePkg = assessProbeFailure({
+      language: 'go',
+      exitCode: 1,
+      stdout: '--- FAIL: TestHuntedProbe (0.00s)\n    BUG: mismatch',
+      stderr: '',
+      probeFilePath: 'cli/beacon/internal/endpoint/lifecycle/spot_r1_probe_test.go',
+      targetFile: 'cli/beacon/internal/endpoint/lifecycle/lifecycle.go',
+      targetSymbol: 'Install',
+      probeContent: [
+        'package lifecycle',
+        '',
+        'import "testing"',
+        '',
+        'func TestHuntedProbe(t *testing.T) {',
+        '  t.Fatalf("BUG: wrong result from Install()")',
+        '}',
+      ].join('\n'),
+    });
+    assert.equal(goSamePkg.valid, true);
+    assert.equal(goSamePkg.category, 'genuine_failure');
+
+    const pyMonorepo = assessProbeFailure({
+      language: 'python',
+      exitCode: 1,
+      stdout: '',
+      stderr: 'AssertionError: BUG: header mutated',
+      probeFilePath: 'tests/test_spot_r1.py',
+      targetFile: 'src/postgrest/src/postgrest/_async/request_builder.py',
+      targetSymbol: 'AsyncRequestBuilder.select',
+      probeContent: [
+        'from postgrest import AsyncPostgrestClient',
+        '',
+        'def helper(x):',
+        '    return x',
+        '',
+        'assert helper(1) == 2, "BUG: header mutated"',
+      ].join('\n'),
+    });
+    assert.equal(pyMonorepo.valid, true);
+    assert.equal(pyMonorepo.category, 'genuine_failure');
+
+    assert.equal(
+      extractGoProbeTestName('package p\nfunc TestHuntedProbe(t *testing.T) {}'),
+      'TestHuntedProbe',
+    );
+    assert.equal(extractSymbolIdentifier('(*Installer).Install'), 'Install');
+    assert.equal(extractSymbolIdentifier('AsyncRequestBuilder.select'), 'select');
   });
 });

@@ -157,6 +157,39 @@ async function hasImmediateOrNamespacePackage(dir: string): Promise<boolean> {
   return false;
 }
 
+const CONTAINER_DIR_NAMES = new Set([
+  'src',
+  'lib',
+  'packages',
+  'integrations',
+  'plugins',
+  'modules',
+  'components',
+  'apps',
+]);
+
+async function isNamespacePackageDir(dir: string): Promise<boolean> {
+  const base = path.basename(dir);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(base)) return false;
+  if (IGNORED_DIRS.has(base) || NON_PACKAGE_TOP_DIRS.has(base) || CONTAINER_DIR_NAMES.has(base)) {
+    return false;
+  }
+  if (await hasAnyMarker(dir, PROJECT_MARKERS)) return false;
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || IGNORED_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+    if (await pathExists(path.join(dir, entry.name, '__init__.py'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function collectProjectRoots(
   dir: string,
   depth: number,
@@ -174,8 +207,12 @@ async function collectProjectRoots(
     return;
   }
 
-  // Never descend into regular Python packages (package interiors).
-  if (depth > 0 && (await pathExists(path.join(dir, '__init__.py')))) {
+  // Never descend into regular Python packages or PEP 420 namespace packages (package interiors).
+  if (
+    depth > 0 &&
+    ((await pathExists(path.join(dir, '__init__.py'))) ||
+      (await isNamespacePackageDir(dir)))
+  ) {
     return;
   }
 
@@ -185,8 +222,7 @@ async function collectProjectRoots(
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-    if (entry.name === 'src') continue;
+    if (IGNORED_DIRS.has(entry.name) || NON_PACKAGE_TOP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
     const childDir = path.join(dir, entry.name);
     await collectProjectRoots(childDir, depth + 1, maxDepth, out);
   }

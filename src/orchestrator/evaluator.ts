@@ -23,6 +23,8 @@ import {
   buildProbeCommand,
   commandTimeoutMs,
   detectProject,
+  extractGoProbeTestName,
+  extractSymbolIdentifier,
   resolveProbeFile,
 } from '../utils/toolchain.js';
 
@@ -35,8 +37,21 @@ const ArchitectReviewSchema = z.object({
   accepted: z.boolean(),
   confidence: z.number().min(0).max(1),
   proofType: z
-    .enum(['repro_test', 'runtime_trace', 'static_proof', 'unproven'])
-    .default('repro_test'),
+    .string()
+    .optional()
+    .transform((val) => {
+      if (
+        val === 'repro_test' ||
+        val === 'runtime_trace' ||
+        val === 'static_proof' ||
+        val === 'unproven'
+      ) {
+        return val;
+      }
+      if (val && /static|inspect|code/i.test(val)) return 'static_proof' as const;
+      if (val && /trace|runtime/i.test(val)) return 'runtime_trace' as const;
+      return 'repro_test' as const;
+    }),
   rationale: z.string().default(''),
   reproductionSteps: z.array(z.string()).default([]),
   rejectionReason: z.string().optional(),
@@ -210,6 +225,8 @@ export class BugEvaluatorAgent {
       const client = new OpenAI({
         baseURL: blackboard.model.baseURL || DEFAULT_META_BASE_URL,
         apiKey,
+        timeout: 60_000,
+        maxRetries: 1,
       });
 
       const start = Date.now();
@@ -273,7 +290,12 @@ export class BugEvaluatorAgent {
     }
 
     if (!probeCommand && probeFilePath) {
-      const spec = await buildProbeCommand(repoDir, project, probeFilePath);
+      const spec = await buildProbeCommand(repoDir, project, probeFilePath, {
+        testName:
+          project.primaryLanguage === 'go'
+            ? extractGoProbeTestName(probeContent)
+            : undefined,
+      });
       probeCommand = spec.command;
     }
 
@@ -327,7 +349,7 @@ export class BugEvaluatorAgent {
     }
 
     // 2. git grep upstream caller + static reachability analysis
-    const targetSymbol = hypothesis.targetSymbol ?? '';
+    const targetSymbol = extractSymbolIdentifier(hypothesis.targetSymbol);
     const [grepCallers, reachability] = await Promise.all([
       targetSymbol
         ? gitGrepUpstreamCallers(repoDir, targetSymbol, primaryFile)
@@ -358,7 +380,25 @@ export class BugEvaluatorAgent {
     if (primaryFile) {
       try {
         const rawSource = await fs.readFile(path.join(repoDir, primaryFile), 'utf8');
-        targetSourceSnippet = rawSource.split(/\r?\n/).slice(0, 160).join('\n');
+        const sourceLines = rawSource.split(/\r?\n/);
+        const headLines = sourceLines.slice(0, 120);
+        if (targetSymbol) {
+          const escaped = targetSymbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const symIdx = sourceLines.findIndex((line, i) => i >= 120 && new RegExp(`\\b${escaped}\\b`).test(line));
+          if (symIdx !== -1) {
+            const winStart = Math.max(120, symIdx - 15);
+            const winEnd = Math.min(sourceLines.length, symIdx + 65);
+            targetSourceSnippet = [
+              ...headLines,
+              `// ... lines ${winStart + 1}-${winEnd} around ${targetSymbol} ...`,
+              ...sourceLines.slice(winStart, winEnd),
+            ].join('\n');
+          } else {
+            targetSourceSnippet = sourceLines.slice(0, 160).join('\n');
+          }
+        } else {
+          targetSourceSnippet = sourceLines.slice(0, 160).join('\n');
+        }
       } catch {
         targetSourceSnippet = '';
       }
@@ -389,7 +429,7 @@ export class BugEvaluatorAgent {
       reachability ? `Reachability Assessment: ${reachability.reason}` : '',
       '',
       `Evaluate strictly: Is this a real, reachable, non-mocked bug? Reject if speculative, unreachable, already guarded by callers, or environmental. Acceptance requires confidence >= ${this.minConfidence}.`,
-      'Return strict JSON: {"accepted":true,"confidence":0.85,"proofType":"repro_test","rationale":"...","reproductionSteps":["..."],"rejectionReason":"..."}',
+      'Return strict JSON with proofType strictly one of "repro_test", "runtime_trace", "static_proof", or "unproven": {"accepted":true,"confidence":0.85,"proofType":"repro_test","rationale":"...","reproductionSteps":["..."],"rejectionReason":"..."}',
     ]
       .filter(Boolean)
       .join('\n');
@@ -402,6 +442,9 @@ export class BugEvaluatorAgent {
         hypothesis.id,
       );
     } catch (err) {
+      if ((createdTempProbe || this.cleanupRejectedProbes) && probeFilePath) {
+        filesToCleanup.add(probeFilePath);
+      }
       return {
         hypothesisId: hypothesis.id,
         accepted: false,

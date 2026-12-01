@@ -36,6 +36,9 @@ import {
   buildProbeCommand,
   commandTimeoutMs,
   detectProject,
+  extractGoProbeTestName,
+  extractSymbolIdentifier,
+  findGoModuleRoot,
   formatFileAuditHeader,
   huntExtensions,
   prepareToolchainWorkspace,
@@ -461,6 +464,8 @@ export class BugHunterAgent {
     const client = new OpenAI({
       baseURL: blackboard.model.baseURL || DEFAULT_META_BASE_URL,
       apiKey,
+      timeout: 60_000,
+      maxRetries: 1,
     });
 
     const start = Date.now();
@@ -503,12 +508,67 @@ export class BugHunterAgent {
     }
 
     const largeRepo = totalTrackedFiles > 50;
+    const resolvedEnv = await resolveRepoEnv(repoDir);
+
+    let goSmokeCmd = 'go list -m';
+    if (largeRepo && project.primaryLanguage === 'go' && !project.manifests.includes('go.mod')) {
+      try {
+        const { stdout } = await execFileAsync('git', ['ls-files', '--', '*go.mod', 'go.mod'], {
+          cwd: repoDir,
+          maxBuffer: 1024 * 1024,
+        });
+        const firstGoMod = stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .find(Boolean);
+        if (firstGoMod) {
+          const goModInfo = await findGoModuleRoot(repoDir, firstGoMod);
+          if (goModInfo && goModInfo.modDir !== '.') {
+            goSmokeCmd = `go list -C "${goModInfo.modDir}" -m`;
+          }
+        }
+      } catch {
+        // Keep default go list -m fallback.
+      }
+    }
+
+    let pythonSmokeCmd = 'python3 -P -c "import sys; print(sys.version_info[0])"';
+    let pythonSmokePkg: string | null = null;
+    if (largeRepo && project.primaryLanguage === 'python') {
+      for (const rootDir of resolvedEnv.pythonRoots) {
+        try {
+          const entries = await fs.readdir(rootDir, { withFileTypes: true });
+          const pkg = entries.find(
+            (e) =>
+              e.isDirectory() &&
+              !e.name.startsWith('.') &&
+              !e.name.startsWith('_') &&
+              e.name !== 'tests' &&
+              e.name !== 'test',
+          );
+          if (pkg) {
+            const initExists = await fs
+              .access(path.join(rootDir, pkg.name, '__init__.py'))
+              .then(() => true)
+              .catch(() => false);
+            if (initExists) {
+              pythonSmokePkg = pkg.name;
+              pythonSmokeCmd = `python3 -P -c "import ${pkg.name}"`;
+              break;
+            }
+          }
+        } catch {
+          // Continue to next root.
+        }
+      }
+    }
+
     const smokeByLanguage: Partial<Record<DetectedProject['primaryLanguage'], string>> = {
       typescript: 'node -e "process.stdout.write(\'ok\')"',
       javascript: 'node -e "process.stdout.write(\'ok\')"',
-      go: 'go list -m',
+      go: goSmokeCmd,
       rust: 'cargo metadata --no-deps --format-version 1',
-      python: 'python3 -P -c "import sys; print(sys.version_info[0])"',
+      python: pythonSmokeCmd,
     };
 
     const buildCmd = largeRepo
@@ -518,23 +578,25 @@ export class BugHunterAgent {
     const outputParts: string[] = [];
 
     if (buildCmd) {
-      const normalizedBuild = normalizeCommandWithVenv(buildCmd, {
-        venvBinDir: null,
-        pythonBinary: null,
-      });
+      const normalizedBuild = normalizeCommandWithVenv(buildCmd, resolvedEnv);
       const res = await runShellCommand(
         normalizedBuild,
         repoDir,
-        env,
+        resolvedEnv.env,
         commandTimeoutMs('build', project.primaryLanguage),
       );
       buildPassed = res.exitCode === 0;
       outputParts.push(`[build] exit=${res.exitCode}\n${res.stdout}\n${res.stderr}`.trim());
+      if (!buildPassed && pythonSmokePkg && /ModuleNotFoundError|No module named/.test(res.stderr)) {
+        this.log(
+          `Python baseline import check failed (import ${pythonSmokePkg}): ${res.stderr.trim().split(/\r?\n/).slice(-1)[0] ?? res.stderr}. If this repo uses uv, run \`uv sync\` to sync .venv.`,
+          'warn',
+        );
+      }
     }
 
     let testsPassed: boolean | undefined;
     if (project.testCommand && !largeRepo) {
-      const resolvedEnv = await resolveRepoEnv(repoDir);
       const normalizedTest = normalizeCommandWithVenv(project.testCommand, resolvedEnv);
       const res = await runShellCommand(
         normalizedTest,
@@ -605,12 +667,20 @@ export class BugHunterAgent {
       probeName,
       targetFile: candidate.targetFile,
     });
-    const probeSpec = await buildProbeCommand(repoDir, project, probeFilePath);
 
     let currentProbeCode = candidate.probeCode;
     let retried = false;
+    let lastProbeCommand = '';
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const probeSpec = await buildProbeCommand(repoDir, project, probeFilePath, {
+        testName:
+          project.primaryLanguage === 'go'
+            ? extractGoProbeTestName(currentProbeCode)
+            : undefined,
+      });
+      lastProbeCommand = probeSpec.command;
+
       this.log(`Writing probe to ${path.relative(repoDir, probeFilePath)} (attempt ${attempt}/2)...`);
       await fs.mkdir(path.dirname(probeFilePath), { recursive: true });
       await fs.writeFile(probeFilePath, currentProbeCode, 'utf8');
@@ -671,6 +741,9 @@ export class BugHunterAgent {
       }
 
       retried = true;
+      this.log(
+        `Attempt 1 probe failed validation (${assessment.category}: ${assessment.reason}); requesting probe rewrite...`,
+      );
       const retryPrompt = [
         `Your reproduction probe for "${candidate.title}" (${candidate.targetFile}) failed validation.`,
         `Failure Category: ${assessment.category}`,
@@ -716,7 +789,7 @@ export class BugHunterAgent {
     return {
       valid: false,
       probeFilePath,
-      probeCommand: probeSpec.command,
+      probeCommand: lastProbeCommand,
       probeCode: currentProbeCode,
       probeOutput: '',
       assessment: {
@@ -849,7 +922,13 @@ export class BugHunterAgent {
 
     const rejectedSignatures = new Set(
       probeHistory
-        .filter((p) => p.verdict === 'rejected')
+        .filter(
+          (p) =>
+            p.verdict === 'rejected' &&
+            !/Missing dependency, binary, or workspace module|Environmental failure|Remote authentication|Network\/service unreachable/i.test(
+              p.reason ?? '',
+            ),
+        )
         .map((p) => p.signature),
     );
 
@@ -857,12 +936,33 @@ export class BugHunterAgent {
       const blocks = await Promise.all(
         files.map(async (candidate) => {
           const raw = fileSnippets.get(candidate.filePath) ?? '';
-          const numbered = raw
-            .split(/\r?\n/)
-            .slice(0, 220)
-            .map((line, idx) => `${idx + 1}: ${line}`)
-            .join('\n')
-            .slice(0, 4000);
+          const lines = raw.split(/\r?\n/);
+          const headEnd = lines.length <= 240 ? lines.length : 140;
+          const snippetParts: string[] = [
+            lines
+              .slice(0, headEnd)
+              .map((line, idx) => `${idx + 1}: ${line}`)
+              .join('\n'),
+          ];
+          const includedRanges: Array<[number, number]> = [[1, headEnd]];
+          for (const finding of candidate.mining.findings.slice(0, 5)) {
+            const start = Math.max(1, finding.line - 15);
+            const end = Math.min(lines.length, finding.line + 25);
+            const alreadyCovered = includedRanges.some(
+              ([a, b]) => start >= a && end <= b,
+            );
+            if (!alreadyCovered) {
+              includedRanges.push([start, end]);
+              snippetParts.push(
+                `... (lines ${start}-${end} around [${finding.kind}] L${finding.line}) ...\n` +
+                  lines
+                    .slice(start - 1, end)
+                    .map((line, idx) => `${start + idx}: ${line}`)
+                    .join('\n'),
+              );
+            }
+          }
+          const numbered = snippetParts.join('\n').slice(0, 7500);
           const fileHeader = await formatFileAuditHeader(
             repoDir,
             project,
@@ -941,8 +1041,10 @@ export class BugHunterAgent {
         '',
         `Ranked Source Files for Round ${roundSpec.round}:\n${contextDigest}`,
         '',
-        `Propose up to ${this.maxCandidatesPerRound} concrete, proof-first bug candidates for this round's archetypes.`,
-        'Return strict JSON: {"candidates":[{"title":"...","description":"...","category":"...","severity":"high","confidence":0.85,"targetFile":"...","targetSymbol":"...","reproHypothesis":"...","evidence":["..."],"probeCode":"..."}]}',
+        `Propose up to ${this.maxCandidatesPerRound} concrete, proof-first bug candidates visible in the code above (prioritizing ${roundSpec.archetypes.join(', ')}, or any of the 13 archetypes).`,
+        'CRITICAL: NEVER invent placeholder titles ("Placeholder", "requires inspection", "exploration needed") or stub probes ("assert False", `t.Fatalf("generated probe failed")`). If no concrete, reproducible bug is visible in these snippets, return {"candidates":[]}.',
+        'IMPORTANT: targetSymbol must be a single exact function, method, or class identifier (no spaces or commentary), and targetFile must match one of the file paths above.',
+        'Return strict JSON: {"candidates":[{"title":"...","description":"...","category":"...","severity":"high","confidence":0.85,"targetFile":"...","targetSymbol":"exactIdentifier","reproHypothesis":"...","evidence":["..."],"probeCode":"..."}]}',
       ]
         .filter(Boolean)
         .join('\n');
@@ -967,6 +1069,22 @@ export class BugHunterAgent {
 
       for (const candidate of parsedCandidates) {
         const sig = `${candidate.targetFile}::${candidate.targetSymbol ?? ''}::${candidate.category}`;
+        const looksPlaceholder =
+          /\b(?:placeholder|tbd|requires\s+(?:repo|local)\s+(?:inspection|verification)|exploration\s+needed)\b/i.test(
+            `${candidate.title} ${candidate.description} ${candidate.reproHypothesis}`,
+          ) ||
+          /^\s*(?:assert\s+False|pass|raise\s+NotImplementedError)\s*$/m.test(
+            candidate.probeCode.trim(),
+          ) ||
+          /\bgenerated probe failed\b/i.test(candidate.probeCode);
+        if (looksPlaceholder) {
+          this.log(
+            `Skipped placeholder/stub candidate "${candidate.title}" in ${candidate.targetFile}.`,
+            'warn',
+          );
+          notes.push(`Skipped placeholder candidate "${candidate.title}" in ${candidate.targetFile}`);
+          continue;
+        }
         if (rejectedSignatures.has(sig)) {
           notes.push(`Skipped previously rejected signature ${sig}`);
           continue;
@@ -1001,16 +1119,17 @@ export class BugHunterAgent {
         const hypothesisId = `hyp-${randomUUID().slice(0, 8)}`;
 
         if (probeResult.valid && candidate.targetSymbol) {
-          const reach = await assessReachability(
-            repoDir,
-            candidate.targetFile,
-            candidate.targetSymbol,
-            { probeContent: probeResult.probeCode },
-          );
+          const cleanSym = extractSymbolIdentifier(candidate.targetSymbol);
+          const reach = cleanSym
+            ? await assessReachability(
+                repoDir,
+                candidate.targetFile,
+                cleanSym,
+                { probeContent: probeResult.probeCode },
+              )
+            : { reachable: true, reason: 'No single symbol extracted; trace verified.' };
           if (!reach.reachable) {
-            if (!this.keepVerifiedProbes || true) {
-              await fs.rm(probeResult.probeFilePath, { force: true }).catch(() => undefined);
-            }
+            await fs.rm(probeResult.probeFilePath, { force: true }).catch(() => undefined);
             notes.push(`Probe rejected for "${candidate.title}" (reachability): ${reach.reason}`);
             if (this.memory) {
               await this.memory.recordProbe(blackboard.repo.fullName, {
@@ -1062,7 +1181,7 @@ export class BugHunterAgent {
           notes.push(
             `Probe rejected for "${candidate.title}": [${probeResult.assessment.category}] ${probeResult.assessment.reason}`,
           );
-          if (this.memory) {
+          if (this.memory && !probeResult.assessment.environmental) {
             await this.memory.recordProbe(blackboard.repo.fullName, {
               hypothesisId,
               title: candidate.title,

@@ -75,6 +75,23 @@ describe('Phase 3: env.ts (Python stdlib shadowing & venv isolation)', () => {
     assert.ok(
       !roots.includes(path.join(repoDir, 'packages', 'worker', 'worker_pkg')),
     );
+
+    // Nested monorepo layout like supabase-py: src/<subpkg>/src/<pkg>/__init__.py
+    await fs.mkdir(path.join(repoDir, 'src', 'postgrest', 'src', 'postgrest'), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(repoDir, 'src', 'postgrest', 'pyproject.toml'),
+      '[project]\nname = "postgrest"\n',
+    );
+    await fs.writeFile(
+      path.join(repoDir, 'src', 'postgrest', 'src', 'postgrest', '__init__.py'),
+      '__version__ = "1.0"\n',
+    );
+    const nestedRoots = await discoverPythonPackageRoots(repoDir);
+    assert.ok(
+      nestedRoots.includes(path.join(repoDir, 'src', 'postgrest', 'src')),
+    );
   });
 
   it('sets PYTHONSAFEPATH=1 and normalizes python/pytest commands with -P and venv', async () => {

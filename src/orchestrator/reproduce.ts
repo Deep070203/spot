@@ -23,6 +23,7 @@ import {
   commandTimeoutMs,
   detectProject,
   detectSourceHeuristics,
+  extractGoProbeTestName,
   formatFileAuditHeader,
   huntExtensions,
   probeInstructions,
@@ -338,7 +339,12 @@ export async function reproduceCandidateLocally(
   }
 
   if (!probeCommand && probeFilePath) {
-    const spec = await buildProbeCommand(repoDir, project, probeFilePath);
+    const spec = await buildProbeCommand(repoDir, project, probeFilePath, {
+      testName:
+        project.primaryLanguage === 'go'
+          ? extractGoProbeTestName(probeContent)
+          : undefined,
+    });
     probeCommand = spec.command;
   }
 

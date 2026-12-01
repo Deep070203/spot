@@ -255,26 +255,122 @@ export function commandTimeoutMs(
   return timeout;
 }
 
+async function collectLanguageCounts(repoDir: string): Promise<Record<ProjectLanguage, number>> {
+  const counts: Record<ProjectLanguage, number> = {
+    python: 0,
+    typescript: 0,
+    javascript: 0,
+    go: 0,
+    rust: 0,
+    unknown: 0,
+  };
+
+  let files: string[] = [];
+  if (await fileExists(path.join(repoDir, '.git'))) {
+    try {
+      const { stdout } = await execFileAsync('git', ['ls-files', '-z'], {
+        cwd: repoDir,
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      files = stdout.split('\0').filter(Boolean);
+    } catch {
+      files = [];
+    }
+  }
+
+  if (files.length === 0) {
+    const skip = new Set(['.git', 'node_modules', 'vendor', 'dist', 'target', 'build', '.venv', 'venv']);
+    async function walk(dir: string, rel: string, depth: number): Promise<void> {
+      if (depth > 5) return;
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (skip.has(entry.name) || entry.name.startsWith('.')) continue;
+        const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          await walk(path.join(dir, entry.name), childRel, depth + 1);
+        } else {
+          files.push(childRel);
+        }
+      }
+    }
+    await walk(repoDir, '', 0);
+  }
+
+  for (const file of files) {
+    const norm = file.replace(/\\/g, '/');
+    if (
+      norm.includes('/node_modules/') ||
+      norm.startsWith('node_modules/') ||
+      norm.includes('/vendor/') ||
+      norm.startsWith('vendor/') ||
+      norm.includes('/dist/') ||
+      norm.startsWith('dist/') ||
+      norm.includes('/target/') ||
+      norm.startsWith('target/') ||
+      norm.endsWith('.d.ts')
+    ) {
+      continue;
+    }
+    const ext = path.posix.extname(norm).toLowerCase();
+    if (ext === '.py') counts.python += 1;
+    else if (ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') counts.typescript += 1;
+    else if (ext === '.go') counts.go += 1;
+    else if (ext === '.rs') counts.rust += 1;
+    else if (ext === '.js' || ext === '.jsx' || ext === '.mjs' || ext === '.cjs') counts.javascript += 1;
+  }
+
+  return counts;
+}
+
 export async function detectProject(repoDir: string): Promise<DetectedProject> {
   const resolved = path.resolve(repoDir);
   const manifests: string[] = [];
   const languages: ProjectLanguage[] = [];
 
-  const pkgJsonRaw = await readTextIfExists(path.join(resolved, 'package.json'));
-  const hasTsConfig = await fileExists(path.join(resolved, 'tsconfig.json'));
-  const pyprojectRaw = await readTextIfExists(path.join(resolved, 'pyproject.toml'));
-  const hasSetupPy = await fileExists(path.join(resolved, 'setup.py'));
-  const hasRequirements = await fileExists(path.join(resolved, 'requirements.txt'));
-  const goModRaw = await readTextIfExists(path.join(resolved, 'go.mod'));
-  const cargoTomlRaw = await readTextIfExists(path.join(resolved, 'Cargo.toml'));
+  const [
+    pkgJsonRaw,
+    hasTsConfig,
+    pyprojectRaw,
+    hasSetupPy,
+    hasRequirements,
+    goModRaw,
+    cargoTomlRaw,
+    sourceCounts,
+  ] = await Promise.all([
+    readTextIfExists(path.join(resolved, 'package.json')),
+    fileExists(path.join(resolved, 'tsconfig.json')),
+    readTextIfExists(path.join(resolved, 'pyproject.toml')),
+    fileExists(path.join(resolved, 'setup.py')),
+    fileExists(path.join(resolved, 'requirements.txt')),
+    readTextIfExists(path.join(resolved, 'go.mod')),
+    readTextIfExists(path.join(resolved, 'Cargo.toml')),
+    collectLanguageCounts(resolved),
+  ]);
 
   let isEsm = false;
-  let hasTypeScript = hasTsConfig;
+  let hasTypeScript = hasTsConfig || sourceCounts.typescript > 0;
   let packageManager: PackageManager = 'unknown';
   let testRunner = 'unknown';
   let testCommand: string | undefined;
   let buildCommand: string | undefined;
   let typecheckCommand: string | undefined;
+
+  const coreCandidates: Array<{ lang: ProjectLanguage; count: number }> = [
+    { lang: 'python', count: sourceCounts.python },
+    { lang: 'typescript', count: sourceCounts.typescript },
+    { lang: 'go', count: sourceCounts.go },
+    { lang: 'rust', count: sourceCounts.rust },
+  ];
+  const coreRanked = coreCandidates.filter((x) => x.count > 0);
+  coreRanked.sort((a, b) => b.count - a.count);
+
+  const dominantSourceLang: ProjectLanguage | undefined =
+    coreRanked[0]?.lang ?? (sourceCounts.javascript > 0 ? 'javascript' : undefined);
 
   if (pkgJsonRaw !== null) {
     manifests.push('package.json');
@@ -293,42 +389,46 @@ export async function detectProject(repoDir: string): Promise<DetectedProject> {
       if (allDeps.typescript || hasTsConfig) {
         hasTypeScript = true;
       }
-      if (await fileExists(path.join(resolved, 'pnpm-lock.yaml'))) {
-        packageManager = 'pnpm';
-      } else if (await fileExists(path.join(resolved, 'yarn.lock'))) {
-        packageManager = 'yarn';
-      } else if (await fileExists(path.join(resolved, 'bun.lockb'))) {
-        packageManager = 'bun';
-      } else {
-        packageManager = 'npm';
-      }
+      if (!dominantSourceLang || dominantSourceLang === 'typescript' || dominantSourceLang === 'javascript') {
+        if (await fileExists(path.join(resolved, 'pnpm-lock.yaml'))) {
+          packageManager = 'pnpm';
+        } else if (await fileExists(path.join(resolved, 'yarn.lock'))) {
+          packageManager = 'yarn';
+        } else if (await fileExists(path.join(resolved, 'bun.lockb'))) {
+          packageManager = 'bun';
+        } else {
+          packageManager = 'npm';
+        }
 
-      if (hasTypeScript) {
-        languages.push('typescript');
-      } else {
-        languages.push('javascript');
-      }
+        if (hasTypeScript) {
+          languages.push('typescript');
+        } else {
+          languages.push('javascript');
+        }
 
-      const scripts = pkg.scripts ?? {};
-      if (scripts.test) testCommand = `${packageManager} test`;
-      if (scripts.build) buildCommand = `${packageManager} run build`;
-      if (scripts.typecheck) {
-        typecheckCommand = `${packageManager} run typecheck`;
-      } else if (hasTypeScript) {
-        typecheckCommand = 'npx tsc --noEmit';
-      }
+        const scripts = pkg.scripts ?? {};
+        if (scripts.test) testCommand = `${packageManager} test`;
+        if (scripts.build) buildCommand = `${packageManager} run build`;
+        if (scripts.typecheck) {
+          typecheckCommand = `${packageManager} run typecheck`;
+        } else if (hasTypeScript) {
+          typecheckCommand = 'npx tsc --noEmit';
+        }
 
-      if (allDeps.vitest || scripts.test?.includes('vitest')) {
-        testRunner = 'vitest';
-      } else if (allDeps.jest || scripts.test?.includes('jest')) {
-        testRunner = 'jest';
-      } else if (allDeps.tsx || scripts.test?.includes('tsx')) {
-        testRunner = 'tsx';
-      } else {
-        testRunner = 'node:test';
+        if (allDeps.vitest || scripts.test?.includes('vitest')) {
+          testRunner = 'vitest';
+        } else if (allDeps.jest || scripts.test?.includes('jest')) {
+          testRunner = 'jest';
+        } else if (allDeps.tsx || scripts.test?.includes('tsx')) {
+          testRunner = 'tsx';
+        } else {
+          testRunner = 'node:test';
+        }
       }
     } catch {
-      languages.push(hasTsConfig ? 'typescript' : 'javascript');
+      if (!dominantSourceLang) {
+        languages.push(hasTsConfig ? 'typescript' : 'javascript');
+      }
     }
   } else if (hasTsConfig) {
     manifests.push('tsconfig.json');
@@ -339,13 +439,13 @@ export async function detectProject(repoDir: string): Promise<DetectedProject> {
     typecheckCommand = 'npx tsc --noEmit';
   }
 
-  if (pyprojectRaw !== null || hasSetupPy || hasRequirements) {
+  if (pyprojectRaw !== null || hasSetupPy || hasRequirements || sourceCounts.python > 0) {
     if (pyprojectRaw !== null) manifests.push('pyproject.toml');
     if (hasSetupPy) manifests.push('setup.py');
     if (hasRequirements) manifests.push('requirements.txt');
-    languages.push('python');
+    if (!languages.includes('python')) languages.push('python');
 
-    if (packageManager === 'unknown') {
+    if (packageManager === 'unknown' || dominantSourceLang === 'python') {
       if (await fileExists(path.join(resolved, 'uv.lock'))) {
         packageManager = 'uv';
       } else if (await fileExists(path.join(resolved, 'poetry.lock'))) {
@@ -355,39 +455,46 @@ export async function detectProject(repoDir: string): Promise<DetectedProject> {
       }
     }
 
-    if (testRunner === 'unknown') {
+    if (testRunner === 'unknown' || dominantSourceLang === 'python') {
       const usesPytest =
         pyprojectRaw?.includes('pytest') ||
         (await fileExists(path.join(resolved, 'pytest.ini'))) ||
         (await fileExists(path.join(resolved, 'conftest.py')));
       testRunner = usesPytest ? 'pytest' : 'unittest';
-      testCommand = testCommand ?? (usesPytest ? 'pytest' : 'python -m unittest');
+      testCommand = usesPytest ? 'pytest' : 'python -m unittest';
     }
   }
 
-  if (goModRaw !== null) {
-    manifests.push('go.mod');
-    languages.push('go');
-    if (packageManager === 'unknown') packageManager = 'go';
-    if (testRunner === 'unknown') {
+  if (goModRaw !== null || sourceCounts.go > 0) {
+    if (goModRaw !== null) manifests.push('go.mod');
+    if (!languages.includes('go')) languages.push('go');
+    if (packageManager === 'unknown' || dominantSourceLang === 'go') packageManager = 'go';
+    if (testRunner === 'unknown' || dominantSourceLang === 'go') {
       testRunner = 'go test';
       testCommand = 'go test ./...';
       buildCommand = 'go build ./...';
     }
   }
 
-  if (cargoTomlRaw !== null) {
-    manifests.push('Cargo.toml');
-    languages.push('rust');
-    if (packageManager === 'unknown') packageManager = 'cargo';
-    if (testRunner === 'unknown') {
+  if (cargoTomlRaw !== null || sourceCounts.rust > 0) {
+    if (cargoTomlRaw !== null) manifests.push('Cargo.toml');
+    if (!languages.includes('rust')) languages.push('rust');
+    if (packageManager === 'unknown' || dominantSourceLang === 'rust') packageManager = 'cargo';
+    if (testRunner === 'unknown' || dominantSourceLang === 'rust') {
       testRunner = 'cargo test';
       testCommand = 'cargo test';
       buildCommand = 'cargo build';
     }
   }
 
-  const primaryLanguage = languages[0] ?? 'unknown';
+  if (dominantSourceLang && !languages.includes(dominantSourceLang)) {
+    languages.unshift(dominantSourceLang);
+  }
+  const primaryLanguage = dominantSourceLang ?? languages[0] ?? 'unknown';
+  if (primaryLanguage !== 'unknown') {
+    const rest = languages.filter((l) => l !== primaryLanguage);
+    languages.splice(0, languages.length, primaryLanguage, ...rest);
+  }
 
   return {
     repoDir: resolved,
@@ -1053,30 +1160,67 @@ function detectMockStandin(
     };
   }
 
+  const normalizedTarget = targetFile?.replace(/\\/g, '/').replace(/^\.\//, '');
+  const isSamePackageGoProbe =
+    Boolean(normalizedTarget?.endsWith('.go')) &&
+    /^\s*package\s+(?!\w+_test\b)[A-Za-z_]\w*/m.test(probeContent);
+
   const hasRealImport = (() => {
+    if (isSamePackageGoProbe) {
+      // Same-package Go *_test.go files access symbols in the target package directly without importing targetFile.
+      return true;
+    }
+
     const importLines = probeContent
       .split(/\r?\n/)
       .filter((line) => /^\s*(?:import|from|require\(|use\s+)/.test(line));
 
-    if (targetFile) {
-      const stem = path
-        .basename(targetFile, path.extname(targetFile))
+    if (normalizedTarget) {
+      const stem = path.posix
+        .basename(normalizedTarget, path.posix.extname(normalizedTarget))
         .replace(/[^a-zA-Z0-9_-]/g, '');
+      if (stem && importLines.some((line) => line.includes(stem))) {
+        return true;
+      }
+
+      // Recognize monorepo package names from path segments (e.g. src/postgrest/src/postgrest/request_builder.py -> postgrest).
+      const ignoredSegments = new Set([
+        'src',
+        'lib',
+        'pkg',
+        'internal',
+        'cmd',
+        'app',
+        'apps',
+        'packages',
+        'tests',
+        'test',
+        '__tests__',
+        '.',
+      ]);
+      const pkgSegments = normalizedTarget
+        .split('/')
+        .slice(0, -1)
+        .filter((seg) => seg.length >= 2 && !ignoredSegments.has(seg) && !seg.startsWith('_'))
+        .map((seg) => seg.replace(/-/g, '_'));
       if (
-        stem &&
-        importLines.some((line) => line.includes(stem))
+        pkgSegments.some((pkg) => {
+          const pkgRe = new RegExp(`\\b${pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+          return importLines.some((line) => pkgRe.test(line));
+        })
       ) {
         return true;
       }
+
       if (
-        probeContent.includes(targetFile) ||
+        probeContent.includes(normalizedTarget) ||
         (stem && new RegExp(`["'\`./]${stem}["'\`./]`).test(probeContent))
       ) {
         return true;
       }
     }
 
-    // Check Go package / crate usage if no explicit import line matched stem.
+    // Check Go package / crate usage / relative imports if no explicit import line matched stem.
     return importLines.some(
       (line) =>
         /\.\.?\//.test(line) ||
@@ -1092,7 +1236,7 @@ function detectMockStandin(
       `(?:^|\\n)\\s*(?:export\\s+)?(?:async\\s+)?(?:function|def|func|fn|class|const)\\s+${escaped}\\b`,
     ).test(probeContent);
 
-    if (localRedefinition && !hasRealImport) {
+    if (localRedefinition && !isSamePackageGoProbe && !hasRealImport) {
       return {
         isMockStandin: true,
         reason: `Probe redefines "${targetSymbol}" locally instead of importing it from "${targetFile ?? 'repository'}".`,
@@ -1112,9 +1256,13 @@ function detectMockStandin(
 
   // Generic stand-in heuristics: stub/fake/mock stand-in comments or local mock implementation without importing targetFile.
   if (targetFile && !hasRealImport) {
+    const probeWithoutTestEntrypoints = probeContent
+      .replace(/\bfunc\s+Test[A-Za-z0-9_]*\s*\(/g, 'TEST_ENTRY(')
+      .replace(/\b(?:async\s+)?def\s+(?:main|test_[A-Za-z0-9_]*)\s*\(/g, 'TEST_ENTRY(')
+      .replace(/\bfn\s+(?:hunted_probe|test_[A-Za-z0-9_]*)\s*\(/g, 'TEST_ENTRY(');
     if (
       /\b(?:mock|stub|fake|stand-?in|reimplement)\b/i.test(probeContent) ||
-      /(?:function|def|func|fn)\s+\w+/.test(probeContent)
+      /(?:function|def|func|fn)\s+\w+/.test(probeWithoutTestEntrypoints)
     ) {
       return {
         isMockStandin: true,
@@ -1221,6 +1369,19 @@ export function assessProbeFailure(
       mockStandin: false,
     };
   }
+  if (
+    isAssertion &&
+    (/\bgenerated probe failed:\s*$/im.test(combinedOutput) ||
+      (input.probeContent && /\bt\.(?:Fatalf|Errorf)\s*\(\s*["'`]generated probe failed\b/i.test(input.probeContent)))
+  ) {
+    return {
+      valid: false,
+      category: 'insufficient_evidence',
+      reason: 'Probe emitted generic placeholder failure ("generated probe failed") instead of asserting a concrete invariant.',
+      environmental: false,
+      mockStandin: false,
+    };
+  }
 
   if (
     !isAssertion &&
@@ -1274,10 +1435,45 @@ function isEntrypointPath(filePath: string): boolean {
   );
 }
 
+export function extractGoProbeTestName(probeContent?: string): string | undefined {
+  if (!probeContent) return undefined;
+  if (/\bfunc\s+TestHuntedProbe\s*\(/.test(probeContent)) {
+    return 'TestHuntedProbe';
+  }
+  const match = probeContent.match(/\bfunc\s+(Test[A-Za-z0-9_]+)\s*\(/);
+  return match?.[1];
+}
+
+export function extractSymbolIdentifier(rawSymbol?: string): string {
+  const trimmed = rawSymbol?.trim() ?? '';
+  if (!trimmed) return '';
+  if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) return trimmed;
+  // Prefer rightmost identifier for dotted or Go receiver forms (e.g. Client.select, (*Installer).Install).
+  const memberMatch = trimmed.match(/(?:^|[.)])([A-Za-z_$][A-Za-z0-9_$]*)$/);
+  if (memberMatch?.[1]) return memberMatch[1];
+  return trimmed.match(/\b([A-Za-z_$][A-Za-z0-9_$]{2,})\b/)?.[1] ?? '';
+}
+
 async function collectRepoSourceFiles(
   repoDir: string,
   maxFiles: number,
 ): Promise<string[]> {
+  try {
+    const { stdout } = await execFileAsync('git', ['ls-files', '-z'], {
+      cwd: repoDir,
+      maxBuffer: 20 * 1024 * 1024,
+    });
+    const tracked = stdout
+      .split('\0')
+      .map((entry) => entry.replace(/\\/g, '/'))
+      .filter((rel) => rel && isHuntSource(rel));
+    if (tracked.length > 0) {
+      return tracked.slice(0, maxFiles);
+    }
+  } catch {
+    // Non-git temp dir; fall back to filesystem walk.
+  }
+
   const results: string[] = [];
 
   async function walk(dir: string): Promise<void> {
@@ -1377,7 +1573,7 @@ export async function assessReachability(
     options.candidateFiles ??
     (options.files
       ? Object.keys(options.files).filter((f) => isHuntSource(f))
-      : await collectRepoSourceFiles(resolvedRepo, options.maxFiles ?? 300));
+      : await collectRepoSourceFiles(resolvedRepo, options.maxFiles ?? 2000));
 
   const callRe = new RegExp(`\\b${escapedSym}\\s*\\(`);
   const callers: CallerReference[] = [];
