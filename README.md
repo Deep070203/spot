@@ -4,7 +4,7 @@
 
 **Spot** is an autonomous, proof-first bug finder, independent evaluator, surgical code-fix agent, QA verifier, and two-phase GitHub Issue + PR contributor pipeline built in TypeScript (Node.js 22+, ESM) and powered by Meta's **Muse Ember** (`muse-ember-1.0`).
 
-It ships with a CLI (`bin/pipeline.ts`), an Express 5 + Server-Sent Events (SSE) **Control Center** web dashboard, repo-isolated behavioral memory, a 30-item Proposal & Patch Vault (`~/.autoharness`), and a `node:test` verification suite.
+It ships with a CLI (`bin/pipeline.ts`), an Express 5 + Server-Sent Events (SSE) **Control Center** web dashboard, repo-isolated behavioral memory, a 30-item Proposal & Patch Vault (`.spot/`), and a `node:test` verification suite.
 
 ---
 
@@ -30,7 +30,7 @@ Spot enforces a **proof-first invariant**: it never proposes a patch without a c
 
 1. **Mode 1 — Targeted Issue Resolution (`-r <repo> -i <issueNumber>`)**
    - Ingests/clones the repo (`DEFAULT_PRS_DIR`, defaulting to `/Users/deepshah/Downloads/PRs/<repo>` or `AUTOHARNESS_REPOS_DIR`).
-   - Recalls repo-isolated behavioral memory (`~/.autoharness/repos/<slug>/`).
+   - Recalls repo-isolated behavioral memory (`.spot/repos/<slug>/`).
    - Analyzes the target GitHub issue locally (`analyzeIssueLocally`) and proves reproduction (`reproduceCandidateLocally`).
    - Deduplicates against probe history, the Proposal Vault, recent commits, and open PRs.
    - Localizes root cause, applies a surgical fix (`CodeFixAgent`) while protecting the probe (`preserveProbe()`), verifies both the probe and regression/smoke checks, drafts the PR, pauses at the Final Human Gate, and submits.
@@ -148,12 +148,14 @@ npm test
 
 ---
 
-## Persistent Storage (`~/.autoharness`)
+## Persistent Storage (`.spot/`)
 
-- `~/.autoharness/repos/<repo-slug>/memory.json` — Global rules + repo-isolated behavioral rules, conventions, and pitfalls.
-- `~/.autoharness/repos/<repo-slug>/probes_history.json` — Past probe signatures and verdicts (`accepted`/`rejected`/`fixed`) to avoid repeating false positives.
-- `~/.autoharness/repos/<repo-slug>/environment.json` — Detected language, package manager, build/test commands.
-- `~/.autoharness/proposals.json` & `~/.autoharness/proposals/<id>/` — 30-item capped Proposal & Patch Vault (`proposal.json`, `patch.diff`, `repro.txt`).
+Persistent state is stored locally inside the Spot repository under `.spot/` (gitignored by default, overridable via `SPOT_MEMORY_DIR`):
+
+- `.spot/repos/<repo-slug>/memory.json` — Global rules + repo-isolated behavioral rules, conventions, and pitfalls.
+- `.spot/repos/<repo-slug>/probes_history.json` — Past probe signatures and verdicts (`accepted`/`rejected`/`fixed`) to avoid repeating false positives.
+- `.spot/repos/<repo-slug>/environment.json` — Detected language, package manager, build/test commands.
+- `.spot/proposals.json` & `.spot/proposals/<id>/` — 30-item capped Proposal & Patch Vault (`proposal.json`, `patch.diff`, `repro.txt`).
 
 ---
 

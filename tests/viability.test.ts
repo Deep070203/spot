@@ -306,6 +306,9 @@ describe('Phase 2: GitHubService', () => {
 
 describe('Phase 2: BehavioralMemory & Proposal Vault', () => {
   it('isolates memory.json, probes_history.json, and environment.json per repo', async () => {
+    const defaultMemory = new BehavioralMemory();
+    assert.equal(path.basename(defaultMemory.baseDir), '.spot');
+
     const baseDir = await makeTempDir('spot-mem-');
     const memory = new BehavioralMemory({ baseDir });
 

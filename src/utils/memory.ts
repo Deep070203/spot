@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import OpenAI from 'openai';
 import { z } from 'zod';
 import {
@@ -9,7 +10,21 @@ import {
   DEFAULT_META_MODEL,
 } from '../orchestrator/blackboard.js';
 
-export const DEFAULT_AUTOHARNESS_DIR = path.join(os.homedir(), '.autoharness');
+function resolveSpotProjectRoot(): string {
+  let cursor = path.dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 6; i += 1) {
+    if (existsSync(path.join(cursor, 'package.json'))) {
+      return cursor;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return process.cwd();
+}
+
+export const DEFAULT_SPOT_DIR = path.join(resolveSpotProjectRoot(), '.spot');
+export const DEFAULT_AUTOHARNESS_DIR = DEFAULT_SPOT_DIR;
 export const MAX_PROPOSALS = 30;
 
 export const DEFAULT_GLOBAL_RULES: readonly string[] = [
@@ -200,7 +215,9 @@ export class BehavioralMemory {
   private readonly completionFn?: TextCompletionFn;
 
   constructor(options: BehavioralMemoryOptions = {}) {
-    this.baseDir = path.resolve(options.baseDir ?? DEFAULT_AUTOHARNESS_DIR);
+    this.baseDir = path.resolve(
+      options.baseDir ?? process.env.SPOT_MEMORY_DIR ?? DEFAULT_SPOT_DIR,
+    );
     this.maxProposals = options.maxProposals ?? MAX_PROPOSALS;
     this.apiKey =
       options.apiKey ?? process.env.META_API_KEY ?? process.env.MODEL_API_KEY;
