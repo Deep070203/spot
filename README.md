@@ -1,3 +1,5 @@
+
+
 # Spot
 
 **Spot** is an autonomous, proof-first bug finder, independent evaluator, surgical code-fix agent, QA verifier, and two-phase GitHub Issue + PR contributor pipeline built in TypeScript (Node.js 22+, ESM) and powered by Meta's **Muse Ember** (`muse-ember-1.0`).
@@ -15,8 +17,8 @@ Spot autonomously hunted, reproduced, localized, fixed, verified, and shipped a 
 ### Demo Video
 
 <!-- Replace the placeholder below with your recorded run video or GitHub asset URL -->
-> _Video walkthrough of Spot finding, proving, fixing, and shipping the issue above coming here._
-
+> _Video walkthrough of Spot finding, proving, fixing, and shipping the issue above on Youtube._
+https://youtu.be/gw6hnRcqQ10
 ---
 
 ## What Spot Does
