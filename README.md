@@ -18,6 +18,7 @@ Spot autonomously hunted, reproduced, localized, fixed, verified, and shipped a 
 
 <!-- Replace the placeholder below with your recorded run video or GitHub asset URL -->
 > _Video walkthrough of Spot finding, proving, fixing, and shipping the issue above on Youtube._
+
 https://youtu.be/gw6hnRcqQ10
 ---
 
